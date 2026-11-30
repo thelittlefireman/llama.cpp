@@ -1,0 +1,118 @@
+name: GCN ISA v27.5 quick wins
+
+on:
+  push:
+    branches: [todo_GCN_ISA_V275_QUICKWINS]
+    paths:
+      - '.github/workflows/gcn-isa-v275.yml'
+      - 'scripts/hip/amdgpu_isa_compare_v27_5.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gfx906:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify analyzer
+        shell: bash
+        run: |
+          echo '64d4cd5baa9a1e98170aecd026934f40caecb246cd5cc07b96cb6efa4a0f9b16  scripts/hip/amdgpu_isa_compare_v27_5.py' | sha256sum -c
+          python -m py_compile scripts/hip/amdgpu_isa_compare_v27_5.py
+      - name: Compile gfx906 once and preserve device assembly
+        shell: bash
+        run: |
+          df -h
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src rocm/dev-ubuntu-22.04:7.2.1 bash -lc '
+            set -euo pipefail
+            apt-get update
+            apt-get install -y build-essential git cmake rocblas-dev hipblas-dev libssl-dev
+            git config --global --add safe.directory /src
+            cmake -B build-isa -S . \
+              -DCMAKE_HIP_COMPILER="$(hipconfig -l)/clang" \
+              -DGPU_TARGETS=gfx906 -DGGML_HIP=ON \
+              -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF \
+              -DCMAKE_BUILD_TYPE=Release -DCMAKE_HIP_FLAGS="--save-temps" \
+              -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF
+            cmake --build build-isa --target ggml-hip -j 2
+          ' 2>&1 | tee build-isa.log
+          find build-isa -name '*.s' | head -n 10 || true
+          df -h
+      - name: Analyze saved gfx906 ISA
+        shell: bash
+        run: |
+          python -u scripts/hip/amdgpu_isa_compare_v27_5.py \
+            --target gfx906 --input-mode saved-asm \
+            --baseline-build build-isa --optimized-build build-isa \
+            --kernels-only --jobs 2 --output isa-report 2>&1 | tee isa-analysis.log
+          test -s isa-report/problem-patterns.tsv
+      - name: Summarize new patterns
+        shell: bash
+        run: |
+          python - <<'PY' | tee isa-report/quickwins.md >> "$GITHUB_STEP_SUMMARY"
+          import csv
+          from collections import Counter
+          from pathlib import Path
+
+          rules = {
+              "minmax3_candidate": "local fusion",
+              "sdwa_extract_alu_candidate": "local fusion",
+              "ds_read2_candidate": "local fusion / LDS",
+              "ds_write2_candidate": "LDS ordering review",
+              "wide_vmem_load_to_lds_candidate": "layout / ISA review",
+              "uniform_valu_candidate": "uniformity review",
+              "uniform_vmem_address_candidate": "uniformity / memory review",
+              "dpp_prefix_scan_candidate": "scan semantics review",
+              "dpp_move_alu_extended_candidate": "DPP fusion review",
+              "bpermute_to_swizzle_candidate": "local shuffle substitution",
+              "lds_scatter_permute_candidate": "wave semantics review",
+              "packed_int16_repack_candidate": "local packing",
+              "dot8_int4_candidate": "algorithmic research",
+          }
+          csv.field_size_limit(100_000_000)
+          root = Path("isa-report")
+          def rows(name):
+              with (root / name).open(newline="") as f:
+                  return list(csv.DictReader(f, delimiter="\t"))
+          functions = {r["symbol"]: r for r in rows("per-function.tsv")}
+          patterns = rows("problem-patterns.tsv")
+          selected = [r for r in patterns if r["pattern"] in rules and int(r["after"]) > 0]
+          if not functions:
+              raise RuntimeError("No GPU kernels found")
+          print("# gfx906 ISA v27.5: static quick-win candidates")
+          print("\nOne build analyzed against itself. Counts are static, not measured speedups.\n")
+          print(f"GPU kernels: {len(functions)}")
+          print("\n| Pattern | Static sites | Kernels | Review |\n|---|---:|---:|---|")
+          for key, effort in rules.items():
+              hits = [r for r in selected if r["pattern"] == key]
+              print(f"| {key} | {sum(int(r['after']) for r in hits)} | {len({r['symbol'] for r in hits})} | {effort} |")
+          for key, effort in rules.items():
+              hits = [r for r in selected if r["pattern"] == key]
+              if not hits:
+                  continue
+              print(f"\n## {key}\n")
+              hits.sort(key=lambda r: int(r["after"]), reverse=True)
+              for r in hits[:3]:
+                  f = functions.get(r["symbol"], {})
+                  print(f"- `{r['name'][:240]}` — {r['after']} sites / {f.get('instructions_after', '?')} instructions, VGPR {f.get('vgpr_after', '?')}.")
+                  example = r.get("examples_after", "").split(" /// ")[0]
+                  if example:
+                      print(f"  - Example: `{example.replace(chr(10), ' ')[:500]}`")
+          PY
+      - name: Upload ISA reports and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gfx906-isa-v275-reports
+          path: |
+            isa-report/
+            build-isa.log
+            isa-analysis.log
+          if-no-files-found: warn
+          retention-days: 7
