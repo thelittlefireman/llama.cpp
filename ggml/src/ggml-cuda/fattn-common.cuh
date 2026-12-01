@@ -936,6 +936,96 @@ static __device__ __forceinline__ void flash_attn_load_tile(
         KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices);
 }
 
+static constexpr __host__ __device__ bool flash_attn_direct_lds_row_ok(const int I, const int R, const int nthreads, const int wave_size) {
+    return I > 0 && R > 0 && wave_size > 0 && nthreads >= wave_size && nthreads % wave_size == 0 &&
+        R % wave_size == 0 && I % (nthreads/wave_size) == 0;
+}
+
+static constexpr __host__ __device__ bool flash_attn_direct_lds_flat_ok(const int I, const int R, const int S, const int nthreads) {
+    return I > 0 && R > 0 && nthreads > 0 && S == R && I*R % nthreads == 0;
+}
+
+#ifdef GCN_BUFFER_TO_LDS_AVAILABLE
+template <int j0, int R, typename T_rsrc>
+static __device__ __forceinline__ void flash_attn_load_tile_direct_lds_row(T_rsrc rsrc, half2 * tile, uint32_t lane, uint32_t row_bytes) {
+    cp_async_buffer_to_lds<j0*4>(rsrc, tile, lane*4, row_bytes);
+    if constexpr (j0 + 64 < R) {
+        flash_attn_load_tile_direct_lds_row<j0 + 64, R>(rsrc, tile, lane, row_bytes);
+    }
+}
+#endif // GCN_BUFFER_TO_LDS_AVAILABLE
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection, bool use_sparse, bool use_direct_lds, bool contiguous, typename T_src, typename T_dst>
+static __device__ __forceinline__ void flash_attn_load_tile_direct_lds(
+        const T_src * const __restrict__ KV, T_dst * const __restrict__ tile, const int stride_KV, const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ rows) {
+#ifdef GCN_BUFFER_TO_LDS_AVAILABLE
+    constexpr int nthreads = warp_size*nwarps;
+    constexpr int wave_size = ggml_cuda_get_physical_warp_size();
+    constexpr int R = J/2;
+    constexpr int S = stride_tile;
+    if constexpr (use_direct_lds && !KV_indirection && !use_sparse && !oob_check && std::is_same_v<T_src, half2> && std::is_same_v<T_dst, half2> &&
+                  wave_size == 64 && nthreads >= wave_size && nthreads % wave_size == 0) {
+        constexpr bool row_ok = flash_attn_direct_lds_row_ok(I, R, nthreads, wave_size);
+        constexpr bool flat_ok = flash_attn_direct_lds_flat_ok(I, R, S, nthreads);
+        constexpr bool padded_ok = S > R && I*S % wave_size == 0;
+        if constexpr (row_ok || flat_ok || padded_ok) {
+            const int tid = threadIdx.y*warp_size + threadIdx.x;
+            const uint32_t lane = tid % wave_size;
+            const uint32_t wave = __builtin_amdgcn_readfirstlane(tid/wave_size);
+            const uint32_t stride = contiguous && S == R ? R : stride_KV;
+            const auto rsrc = cp_async_buffer_rsrc(KV + int64_t(k_VKQ_0)*stride, ((I-1)*stride + R)*4);
+            if constexpr (row_ok) {
+#pragma unroll
+                for (int i0 = 0; i0 < I; i0 += nthreads/wave_size) {
+                    const uint32_t i = i0 + wave;
+                    flash_attn_load_tile_direct_lds_row<0, R>(rsrc, tile + i*S, lane, i*stride*4);
+                }
+            } else if constexpr (flat_ok) {
+#pragma unroll
+                for (int l0 = 0; l0 < I*R; l0 += nthreads) {
+                    const uint32_t base = l0 + wave*wave_size;
+                    if constexpr (contiguous) {
+                        cp_async_buffer_to_lds(rsrc, tile + base, (wave*wave_size + lane)*4, l0*4);
+                    } else {
+                        const uint32_t p = l0%R + wave*wave_size + lane;
+                        const uint32_t voffset = (p/R*stride + p%R)*4;
+                        cp_async_buffer_to_lds(rsrc, tile + base, voffset, (l0/R)*stride*4);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int l0 = 0; l0 < I*S; l0 += nthreads) {
+                    const uint32_t base = l0 + wave*wave_size;
+                    if (l0 + nthreads <= I*S || base < I*S) {
+                        const uint32_t p = l0%S + wave*wave_size + lane;
+                        const uint32_t i = p/S;
+                        const uint32_t j = p%S;
+                        // Padding lanes read the first valid dword in their row.
+                        const uint32_t voffset = (i*stride + (j < R ? j : 0))*4;
+                        cp_async_buffer_to_lds(rsrc, tile + base, voffset, (l0/S)*stride*4);
+                    }
+                }
+            }
+            return;
+        }
+    }
+#endif // GCN_BUFFER_TO_LDS_AVAILABLE
+    flash_attn_load_tile<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection || use_sparse, false, T_src, T_dst>
+        (KV, tile, J/2, stride_KV, k_VKQ_0, i_sup, rows);
+}
+
+#ifdef GGML_USE_HIP
+static bool flash_attn_direct_lds_buffer_span_valid(const ggml_tensor * tensor, size_t row_bytes, int nbatch_fa) {
+    // The scalar buffer offset is not included in hardware bounds checking.
+    return tensor->type == GGML_TYPE_F16 && tensor->nb[0] == sizeof(half) &&
+        uintptr_t(tensor->data) % sizeof(half2) == 0 &&
+        tensor->nb[1] % sizeof(half2) == 0 && tensor->nb[2] % sizeof(half2) == 0 && tensor->nb[3] % sizeof(half2) == 0 &&
+        tensor->nb[1] >= row_bytes && tensor->nb[1] <= UINT32_MAX &&
+        tensor->nb[2]/sizeof(half2) <= INT32_MAX &&
+        nbatch_fa > 1 && tensor->nb[1] <= (UINT32_MAX - row_bytes)/(nbatch_fa - 1);
+}
+#endif // GGML_USE_HIP
+
 // Helper function to get a C++ type for calculating pointer offsets from a ggml type:
 template <ggml_type type>
 static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
