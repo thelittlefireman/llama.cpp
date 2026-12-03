@@ -433,16 +433,16 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     constexpr bool direct_K = !oob_check && !use_sparse && !bias_indexed && !use_logit_softcap && nbatch_K == 128 &&
         std::is_same_v<T_K, half2> && std::is_same_v<T_vec_dot, half2> &&
         ((DKQ == 128 && (ncols == 8 || ncols == 16)) || (DKQ == 256 && (ncols == 4 || ncols == 8 || ncols == 16 || ncols == 32)));
+    const bool load_direct_K = direct_K && rows == nullptr && k_VKQ_sup >= nbatch_fa &&
+        stride_K2 >= DKQ/2 && reinterpret_cast<uintptr_t>(K_h2) % 4 == 0;
     if constexpr (direct_K) {
-        if (rows == nullptr && k_VKQ_sup >= nbatch_fa && stride_K2 >= DKQ/2 && reinterpret_cast<uintptr_t>(K_h2) % 4 == 0) {
+        if (load_direct_K) {
             flash_attn_tile_load_global_to_lds<warp_size, nwarps, nbatch_fa, nbatch_K/2, stride_tile_K>(
                 K_h2 + k_KQ_0/2, KV_tmp, stride_K2, k_VKQ_0);
             cp_async_global_to_lds_wait_all();
-        } else {
-            flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
-                (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
         }
-    } else
+    }
+    if (!load_direct_K)
 #endif // GCN_GLOBAL_TO_LDS_AVAILABLE
     {
         flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
@@ -706,11 +706,9 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
                         V_h2, KV_tmp, stride_V2, k_VKQ_0 + k0);
                 }
                 cp_async_global_to_lds_wait_all();
-            } else {
-                flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_vec_dot>
-                    (V_h2, KV_tmp, DV/2, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
             }
-        } else
+        }
+        if (!prefetch_V)
 #endif // GCN_GLOBAL_TO_LDS_AVAILABLE
         {
             flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_vec_dot>
