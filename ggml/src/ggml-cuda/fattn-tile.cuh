@@ -385,6 +385,29 @@ static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
 #endif // GGML_USE_HIP
 
+#ifdef GCN_GLOBAL_TO_LDS_AVAILABLE
+// Each physical wave owns a contiguous group of rows.
+template <int warp_size, int nwarps, int I, int row_words, int stride_tile>
+static __device__ __forceinline__ void flash_attn_tile_load_global_to_lds(const half2 * src, half2 * dst, const int stride_src, const int row0) {
+    constexpr int wave_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwaves = nwarps*warp_size / wave_size;
+    constexpr int rows_per_wave = I / nwaves;
+    constexpr int group_rows = rows_per_wave >= 8 ? 8 : 4;
+    static_assert(wave_size == 64 && nwarps*warp_size % wave_size == 0, "bad wave size");
+    static_assert(I % nwaves == 0 && rows_per_wave % group_rows == 0, "bad row count");
+
+    const int tid = threadIdx.y*warp_size + threadIdx.x;
+    const int wave = tid / wave_size;
+    const int lane = tid % wave_size;
+#pragma unroll
+    for (int r = 0; r < rows_per_wave; r += group_rows) {
+        const int row = wave*rows_per_wave + r;
+        cp_async_global_to_lds_group<row_words, stride_tile, group_rows>(
+            src + (int64_t(row0) + row)*stride_src, dst + row*stride_tile, stride_src, lane);
+    }
+}
+#endif // GCN_GLOBAL_TO_LDS_AVAILABLE
+
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_K>
@@ -406,8 +429,25 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
 
     constexpr int stride_tile_K = std::is_same_v<T_vec_dot, half2> ? nbatch_K/2 + cpy_ne : nbatch_K + cpy_ne;
-    flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
-        (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
+#ifdef GCN_GLOBAL_TO_LDS_AVAILABLE
+    constexpr bool direct_K = !oob_check && !use_sparse && !bias_indexed && !use_logit_softcap && nbatch_K == 128 &&
+        std::is_same_v<T_K, half2> && std::is_same_v<T_vec_dot, half2> &&
+        ((DKQ == 128 && (ncols == 8 || ncols == 16)) || (DKQ == 256 && (ncols == 4 || ncols == 8 || ncols == 16 || ncols == 32)));
+    if constexpr (direct_K) {
+        if (rows == nullptr && k_VKQ_sup >= nbatch_fa && stride_K2 >= DKQ/2 && reinterpret_cast<uintptr_t>(K_h2) % 4 == 0) {
+            flash_attn_tile_load_global_to_lds<warp_size, nwarps, nbatch_fa, nbatch_K/2, stride_tile_K>(
+                K_h2 + k_KQ_0/2, KV_tmp, stride_K2, k_VKQ_0);
+            cp_async_global_to_lds_wait_all();
+        } else {
+            flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
+                (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
+        }
+    } else
+#endif // GCN_GLOBAL_TO_LDS_AVAILABLE
+    {
+        flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
+            (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
+    }
     __syncthreads();
 
 #ifdef FAST_FP16_AVAILABLE
@@ -573,6 +613,37 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         KQ_max_new[0] = warp_reduce_max<np>(KQ_max_new[0]);
     }
 
+    static_assert(DV <= DKQ, "bad DV");
+    static_assert(DV % nbatch_K == 0 || (nbatch_K % 3 == 0 && DV % (nbatch_K*2/3) == 0), "bad nbatch_K");
+    constexpr int nbatch_V = (DV % nbatch_K == 0 ? nbatch_K : nbatch_K*2/3) * nbatch_fa / DV; // Number of V columns that fit in SRAM for K.
+    static_assert(nbatch_fa % nbatch_V == 0, "bad nbatch_V");
+    static_assert(nbatch_V % np == 0, "bad nbatch_V");
+    constexpr int stride_tile_V = std::is_same_v<T_vec_dot, half2> ? DV/2 : DV;
+
+#ifdef GCN_GLOBAL_TO_LDS_AVAILABLE
+    constexpr bool direct_V = !oob_check && !use_sparse && !bias_indexed && !use_logit_softcap && DKQ == DV &&
+        (DV == 128 || DV == 256) && (ncols == 4 || ncols == 8 || ncols == 16 || ncols == 32) &&
+        std::is_same_v<T_V, half2> && std::is_same_v<T_vec_dot, half2>;
+    const bool prefetch_V = direct_V && rows == nullptr && k_VKQ_sup >= nbatch_fa &&
+        stride_V2 >= DV/2 && reinterpret_cast<uintptr_t>(V_h2) % 4 == 0;
+    if constexpr (direct_V) {
+        if (prefetch_V) {
+            // The preceding barrier releases KV_tmp after the last K read.
+            flash_attn_tile_load_global_to_lds<warp_size, nwarps, nbatch_V, DV/2, stride_tile_V>(
+                V_h2, KV_tmp, stride_V2, k_VKQ_0);
+            // Keep the softmax after the asynchronous copy issue.
+#pragma unroll
+            for (int jc = 0; jc < cpw; ++jc) {
+                asm volatile("" : "+v"(KQ_max[jc]), "+v"(KQ_max_new[jc]) :: "memory");
+#pragma unroll
+                for (int i = 0; i < nbatch_fa/(np*warp_size); ++i) {
+                    asm volatile("" : "+v"(KQ_acc[i*cpw + jc]) :: "memory");
+                }
+            }
+        }
+    }
+#endif // GCN_GLOBAL_TO_LDS_AVAILABLE
+
     // Calculate KQ softmax, write to shared KQ buffer, re-scale VKQ accumulators:
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; jc0 += KQ_cs) {
@@ -625,16 +696,26 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     }
 
     // VKQ = V @ KQ matrix multiplication:
-    static_assert(DV <= DKQ, "bad DV");
-    static_assert(DV % nbatch_K == 0 || (nbatch_K % 3 == 0 && DV % (nbatch_K*2/3) == 0), "bad nbatch_K");
-    constexpr int nbatch_V = (DV % nbatch_K == 0 ? nbatch_K : nbatch_K*2/3) * nbatch_fa / DV; // Number of V columns that fit in SRAM for K.
-    static_assert(nbatch_fa % nbatch_V == 0, "bad nbatch_V");
-    static_assert(nbatch_V % np == 0, "bad nbatch_V");
-    constexpr int stride_tile_V = std::is_same_v<T_vec_dot, half2> ? DV/2 : DV;
 #pragma unroll
     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
-        flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_vec_dot>
-            (V_h2, KV_tmp, DV/2, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
+#ifdef GCN_GLOBAL_TO_LDS_AVAILABLE
+        if constexpr (direct_V) {
+            if (prefetch_V) {
+                if (k0 != 0) {
+                    flash_attn_tile_load_global_to_lds<warp_size, nwarps, nbatch_V, DV/2, stride_tile_V>(
+                        V_h2, KV_tmp, stride_V2, k_VKQ_0 + k0);
+                }
+                cp_async_global_to_lds_wait_all();
+            } else {
+                flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_vec_dot>
+                    (V_h2, KV_tmp, DV/2, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
+            }
+        } else
+#endif // GCN_GLOBAL_TO_LDS_AVAILABLE
+        {
+            flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_vec_dot>
+                (V_h2, KV_tmp, DV/2, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
+        }
         __syncthreads();
 
 #ifdef FAST_FP16_AVAILABLE
