@@ -432,7 +432,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
 #ifdef GCN_GLOBAL_TO_LDS_AVAILABLE
     constexpr bool direct_K = !oob_check && !use_sparse && !bias_indexed && !use_logit_softcap && nbatch_K == 128 &&
         std::is_same_v<T_K, half2> && std::is_same_v<T_vec_dot, half2> &&
-        ((DKQ == 128 && (ncols == 8 || ncols == 16)) || (DKQ == 256 && (ncols == 4 || ncols == 8 || ncols == 16 || ncols == 32)));
+        (DKQ == 128 || DKQ == 256) && (ncols == 4 || ncols == 8 || ncols == 16 || ncols == 32);
     const bool load_direct_K = direct_K && rows == nullptr && k_VKQ_sup >= nbatch_fa &&
         stride_K2 >= DKQ/2 && reinterpret_cast<uintptr_t>(K_h2) % 4 == 0;
     if constexpr (direct_K) {
