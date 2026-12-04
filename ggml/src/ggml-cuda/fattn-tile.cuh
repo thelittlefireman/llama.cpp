@@ -408,6 +408,61 @@ static __device__ __forceinline__ void flash_attn_tile_load_global_to_lds(const 
 }
 #endif // GCN_GLOBAL_TO_LDS_AVAILABLE
 
+#if defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
+// Interleave independent columns to fill the DPP source dependency slots.
+#define FATTN_DPP_OP(op, v, ctrl, rows) op " " v ", " v ", " v " " ctrl " row_mask:" rows " bank_mask:0xf bound_ctrl:0\n\t"
+#define FATTN_DPP_SINGLE(op, ctrl, rows) FATTN_DPP_OP(op, "%0", ctrl, rows) "s_nop 1\n\t"
+#define FATTN_DPP_PAIR(op, ctrl, rows) FATTN_DPP_OP(op, "%0", ctrl, rows) FATTN_DPP_OP(op, "%1", ctrl, rows) "v_nop\n\t"
+#define FATTN_DPP_QUAD(op, ctrl, rows) FATTN_DPP_OP(op, "%0", ctrl, rows) FATTN_DPP_OP(op, "%1", ctrl, rows) FATTN_DPP_OP(op, "%2", ctrl, rows) FATTN_DPP_OP(op, "%3", ctrl, rows)
+#define FATTN_DPP_ROWS(op, group) "s_nop 4\n\t" group(op, "quad_perm:[1,0,3,2]", "0xf") group(op, "quad_perm:[2,3,0,1]", "0xf") group(op, "row_ror:4", "0xf") group(op, "row_ror:8", "0xf")
+
+template <bool sum, int ncols>
+static __device__ __forceinline__ void flash_attn_tile_reduce_dpp(float (&x)[ncols]) {
+    if constexpr (ncols % 4 == 0) {
+#pragma unroll
+        for (int c = 0; c < ncols; c += 4) {
+            if constexpr (sum) {
+                asm volatile(FATTN_DPP_ROWS("v_add_f32_dpp", FATTN_DPP_QUAD) FATTN_DPP_QUAD("v_add_f32_dpp", "row_bcast:15", "0xa")
+                    : "+&v"(x[c]), "+&v"(x[c+1]), "+&v"(x[c+2]), "+&v"(x[c+3]));
+            } else {
+                asm volatile(FATTN_DPP_ROWS("v_max_f32_dpp", FATTN_DPP_QUAD) FATTN_DPP_QUAD("v_max_f32_dpp", "row_bcast:15", "0xa")
+                    : "+&v"(x[c]), "+&v"(x[c+1]), "+&v"(x[c+2]), "+&v"(x[c+3]));
+            }
+        }
+    } else if constexpr (ncols % 2 == 0) {
+#pragma unroll
+        for (int c = 0; c < ncols; c += 2) {
+            if constexpr (sum) {
+                asm volatile(FATTN_DPP_ROWS("v_add_f32_dpp", FATTN_DPP_PAIR) FATTN_DPP_PAIR("v_add_f32_dpp", "row_bcast:15", "0xa")
+                    : "+&v"(x[c]), "+&v"(x[c+1]));
+            } else {
+                asm volatile(FATTN_DPP_ROWS("v_max_f32_dpp", FATTN_DPP_PAIR) FATTN_DPP_PAIR("v_max_f32_dpp", "row_bcast:15", "0xa")
+                    : "+&v"(x[c]), "+&v"(x[c+1]));
+            }
+        }
+    } else {
+#pragma unroll
+        for (int c = 0; c < ncols; ++c) {
+            if constexpr (sum) {
+                asm volatile(FATTN_DPP_ROWS("v_add_f32_dpp", FATTN_DPP_SINGLE) FATTN_DPP_OP("v_add_f32_dpp", "%0", "row_bcast:15", "0xa") : "+v"(x[c]));
+            } else {
+                asm volatile(FATTN_DPP_ROWS("v_max_f32_dpp", FATTN_DPP_SINGLE) FATTN_DPP_OP("v_max_f32_dpp", "%0", "row_bcast:15", "0xa") : "+v"(x[c]));
+            }
+        }
+    }
+    // Broadcast the last lane of each logical warp, not the physical wave.
+#pragma unroll
+    for (int c = 0; c < ncols; ++c) {
+        x[c] = ggml_cuda_shfl(x[c], WARP_SIZE - 1, WARP_SIZE);
+    }
+}
+#undef FATTN_DPP_ROWS
+#undef FATTN_DPP_QUAD
+#undef FATTN_DPP_PAIR
+#undef FATTN_DPP_SINGLE
+#undef FATTN_DPP_OP
+#endif // defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
+
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_K>
@@ -566,6 +621,10 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
     }
 
+#if defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
+    constexpr bool use_dpp = warp_size == WARP_SIZE && !use_sparse && !bias_indexed && !use_logit_softcap && std::is_same_v<T_K, half2> && std::is_same_v<T_V, half2>;
+#endif // defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
+
     // Apply logit softcap + mask, update KQ_max:
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
@@ -597,8 +656,19 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             }
         }
 
-        KQ_max_new[jc0] = warp_reduce_max<warp_size>(KQ_max_new[jc0]);
+#if defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (!use_dpp)
+#endif // defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
+        {
+            KQ_max_new[jc0] = warp_reduce_max<warp_size>(KQ_max_new[jc0]);
+        }
     }
+
+#if defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (use_dpp) {
+        flash_attn_tile_reduce_dpp<false>(KQ_max_new);
+    }
+#endif // defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
 
     if constexpr (np == 1) {
         __syncthreads();
@@ -1027,9 +1097,16 @@ static __global__ void flash_attn_tile(
         }
     }
 
+#if defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (warp_size == WARP_SIZE && !use_sparse && !bias_indexed && !use_logit_softcap && std::is_same_v<T_K, half2> && std::is_same_v<T_V, half2>) {
+        flash_attn_tile_reduce_dpp<true>(KQ_sum);
+    } else
+#endif // defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
+    {
 #pragma unroll
-    for (int jc0 = 0; jc0 < cpw; ++jc0) {
-        KQ_sum[jc0] = warp_reduce_sum<warp_size>(KQ_sum[jc0]);
+        for (int jc0 = 0; jc0 < cpw; ++jc0) {
+            KQ_sum[jc0] = warp_reduce_sum<warp_size>(KQ_sum[jc0]);
+        }
     }
 
     if constexpr (np > 1) {
