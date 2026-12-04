@@ -19,7 +19,7 @@ def find_no_device_code_kernels(ir):
             continue
         calls_stub = re.search(r'\bcall\b[^\n]*@_ZL14no_device_code', body)
         has_error = bool(error_strings.intersection(re.findall(r'@[\w.$-]+', body)))
-        has_trap = '@llvm.trap(' in body
+        has_trap = bool(re.search(r'\bcall\b[^\n]*@(?:llvm\.trap|abort|__ockl_abort|llvm\.amdgcn\.s\.trap)\(', body))
         if calls_stub or (has_error and has_trap):
             stubs.add(name)
     return kernels, stubs
@@ -42,7 +42,7 @@ def scan(directory, llvm):
             print(f'{"STUB" if name in stubs else "REAL/UNKNOWN"} {name}')
         if not stubs:
             for line in ir.splitlines():
-                if 'no_device_code' in line or 'llvm.trap' in line or 'has no device code' in line:
+                if any(marker in line for marker in ('no_device_code', 'trap', 'abort', 'has no device code', '__ockl_printf')):
                     print(line[:500])
     return kernels, kernels - real
 
@@ -50,7 +50,9 @@ def scan(directory, llvm):
 def probe(llvm):
     common = Path('ggml/src/ggml-cuda/common.cuh').read_text()
     helper = common[common.index('[[noreturn]]\nstatic __device__ void no_device_code('):common.index('\n#ifdef __CUDA_ARCH__\n#define NO_DEVICE_CODE')]
-    source = '#include <hip/hip_runtime.h>\n#define GGML_USE_HIP\n#define GGML_UNUSED(x) (void)(x)\n' + helper + r'''
+    vendor = Path('ggml/src/ggml-cuda/vendors/hip.h').read_text()
+    trap = next(line for line in vendor.splitlines() if line.startswith('#define __trap()'))
+    source = '#include <hip/hip_runtime.h>\n#define GGML_USE_HIP\n#define GGML_UNUSED(x) (void)(x)\n' + trap + '\n' + helper + r'''
 #define NO_DEVICE_CODE no_device_code(__FILE__, __LINE__, __FUNCTION__, 908, "")
 extern "C" __global__ void stub(float * out) { (void)out; NO_DEVICE_CODE; }
 extern "C" __global__ void small_real(float * out) { *out = 1.0f; }
