@@ -584,6 +584,16 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     }
 }
 
+template <bool fast_exp>
+static __device__ __forceinline__ float flash_attn_tile_exp(float x) {
+#if defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (fast_exp) {
+        return __expf(x);
+    }
+#endif // defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
+    return expf(x);
+}
+
 // Function that performs a single iteration of the main loop over up to nbatch_fa tokens.
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int DV, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_KQ, typename T_acc, typename T_K, typename T_V>
@@ -748,6 +758,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     }
 #endif // GCN_GLOBAL_TO_LDS_AVAILABLE
 
+    constexpr bool fast_exp = !use_sparse && !bias_indexed && !use_logit_softcap && std::is_same_v<T_K, half2> && std::is_same_v<T_V, half2>;
+
     // Calculate KQ softmax, write to shared KQ buffer, re-scale VKQ accumulators:
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; jc0 += KQ_cs) {
@@ -761,14 +773,14 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         for (int jc1 = 0; jc1 < KQ_cs; ++jc1) {
             const int jc = jc0 + jc1;
 
-            const float KQ_max_scale = expf(KQ_max[jc] - KQ_max_new[jc]);
+            const float KQ_max_scale = flash_attn_tile_exp<fast_exp>(KQ_max[jc] - KQ_max_new[jc]);
             KQ_max[jc] = KQ_max_new[jc];
 
             float KQ_sum_add = 0.0f;
 #pragma unroll
             for (int i0 = 0; i0 < nbatch_fa; i0 += np*warp_size) {
                 const float val = !oob_check || i0 + (threadIdx.y % np)*warp_size + threadIdx.x < static_cast<uint32_t>(k_VKQ_sup) ?
-                    expf(KQ_acc[(i0/(np*warp_size))*cpw + jc] - KQ_max[jc]) : 0.0f;
+                    flash_attn_tile_exp<fast_exp>(KQ_acc[(i0/(np*warp_size))*cpw + jc] - KQ_max[jc]) : 0.0f;
                 KQ_sum_add += val;
                 tmp[i0/(np*warp_size)][jc1] = val;
             }
