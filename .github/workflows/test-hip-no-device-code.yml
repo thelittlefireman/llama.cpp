@@ -1,4 +1,4 @@
-name: Test HIP NO_DEVICE_CODE detection
+name: Measure HIP kernel code sizes
 
 on:
   push:
@@ -10,31 +10,45 @@ permissions:
   contents: read
 
 jobs:
-  probe:
+  measure:
     runs-on: ubuntu-22.04
     container: rocm/dev-ubuntu-22.04:7.2.4
-    timeout-minutes: 20
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
       - name: Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake rocblas-dev hipblas-dev libssl-dev python3
+          sudo apt-get install -y build-essential cmake llvm rocblas-dev hipblas-dev libssl-dev python3 python3-yaml
       - name: Test compiler IR
-        shell: bash
-        run: |
-          python3 scripts/hip/probe-no-device-code.py probe "$(hipconfig -l)"
-      - name: Configure real HIP kernels
+        run: python3 scripts/hip/probe-no-device-code.py probe "$(hipconfig -l)"
+      - name: Configure HIP metrics
         run: |
           cmake -B build -S . \
             -DCMAKE_HIP_COMPILER="$(hipconfig -l)/clang" \
             -DGPU_TARGETS=gfx908 \
             -DGGML_HIP=ON \
             -DGGML_HIP_EXPORT_METRICS=On \
-            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
             -DCMAKE_HIP_FLAGS="-Xarch_device -fsave-optimization-record=yaml -Xarch_device -foptimization-record-passes=kernel-resource-usage" \
             -DCMAKE_BUILD_TYPE=Release
-      - name: Test real Flash Attention and scale kernels
+      - name: Build all HIP kernels
         shell: bash
         run: |
-          python3 scripts/hip/probe-no-device-code.py real "$(hipconfig -l)"
+          set -o pipefail
+          CCACHE_DISABLE=1 cmake --build build --target ggml-hip -j "$(nproc)" 2>&1 | tee metrics.log | sed -e '/Rpass-analysis=kernel-resource-usage/d' -e '/remark:/d' -e '/^$/d'
+      - name: Measure and classify kernel sizes
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 scripts/hip/measure-no-device-code.py build/ggml/src/ggml-hip "$(hipconfig -l)" | tee kernel-size-summary.txt
+          cat kernel-size-summary.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload kernel size data
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gfx908-kernel-size-measurements
+          path: |
+            kernel-size-summary.txt
+            kernel-sizes.tsv
+            kernel-size-occurrences.tsv
+            small-kernel-ir.txt
