@@ -747,6 +747,20 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
                     VKQ[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size] += V_k[i0/warp_size]*KQ_k[jc_VKQ_0];
                 }
             }
+#if defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
+            if constexpr (!use_sparse && !bias_indexed && !use_logit_softcap && std::is_same_v<T_K, half2> && std::is_same_v<T_V, half2>) {
+                // Limit the number of KV rows with live operands in VGPRs.
+                if ((k1/np + 1) % 4 == 0 && k1 + np < nbatch_V) {
+#pragma unroll
+                    for (int i = 0; i < cpw*((DVp/2)/warp_size); ++i) {
+                        uint32_t bits;
+                        __builtin_memcpy(&bits, &VKQ[i], sizeof(bits));
+                        asm volatile("" : "+v"(bits) :: "memory");
+                        __builtin_memcpy(&VKQ[i], &bits, sizeof(bits));
+                    }
+                }
+            }
+#endif // defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
         }
 #else
 #pragma unroll
