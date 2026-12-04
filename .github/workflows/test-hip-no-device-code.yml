@@ -1,0 +1,40 @@
+name: Test HIP NO_DEVICE_CODE detection
+
+on:
+  push:
+    branches:
+      - test/hip-no-device-code-ir
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-22.04
+    container: rocm/dev-ubuntu-22.04:7.2.4
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake rocblas-dev hipblas-dev libssl-dev python3
+      - name: Test compiler IR
+        shell: bash
+        run: |
+          python3 scripts/hip/probe-no-device-code.py probe "$(hipconfig -l)"
+      - name: Configure real HIP kernels
+        run: |
+          cmake -B build -S . \
+            -DCMAKE_HIP_COMPILER="$(hipconfig -l)/clang" \
+            -DGPU_TARGETS=gfx908 \
+            -DGGML_HIP=ON \
+            -DGGML_HIP_EXPORT_METRICS=On \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_HIP_FLAGS="-Xarch_device -fsave-optimization-record=yaml -Xarch_device -foptimization-record-passes=kernel-resource-usage" \
+            -DCMAKE_BUILD_TYPE=Release
+      - name: Test real Flash Attention and scale kernels
+        shell: bash
+        run: |
+          python3 scripts/hip/probe-no-device-code.py real "$(hipconfig -l)"
