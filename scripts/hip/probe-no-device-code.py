@@ -77,6 +77,13 @@ extern "C" __global__ void conditional_trap(float * out, int fail) {
         if not expected <= kernels or stubs != {'stub'}:
             raise RuntimeError(f'Probe mismatch: kernels={kernels}, stubs={stubs}')
         print('PASS: all five probe cases classified correctly')
+        for binary in sorted(path.rglob('*-hip-amdgcn-*.out')):
+            output = subprocess.check_output(['/usr/bin/llvm-nm', '--defined-only', '--format=posix', '--print-size', '--radix=d', str(binary)], text=True)
+            sizes = {parts[0]: int(parts[3]) for line in output.splitlines() if len(parts := line.split()) == 4 and parts[1] in 'TtWw' and parts[3].isdigit()}
+            for name in sorted(expected):
+                if name not in sizes or sizes[name] <= 0:
+                    raise RuntimeError(f'Missing probe code size for {name}')
+                print(f'PROBE SIZE: {name} {sizes[name]} B, {"stub" if name in stubs else "non-stub"}')
 
 
 def real(llvm):
