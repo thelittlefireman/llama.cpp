@@ -918,8 +918,22 @@ static __global__ void flash_attn_tile(
     // VKQ == Accumulators in registers for the final VKQ result.
 #ifdef FAST_FP16_AVAILABLE
     __shared__ half2 Q_tmp[ncols * DKQ/2];
+#if defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
+    constexpr int kv_words = nbatch_fa * (nbatch_K/2 + cpy_ne) + DVp-DV;
+    constexpr int nbatch_V = (DV % nbatch_K == 0 ? nbatch_K : nbatch_K*2/3) * nbatch_fa / DV;
+    constexpr int v_words = nbatch_V * (DV/2);
+    constexpr int kq_words = ncols * nbatch_fa/2;
+    constexpr bool alias_KQ = !use_sparse && !bias_indexed && !use_logit_softcap && std::is_same_v<T_K, half2> &&
+        std::is_same_v<T_V, half2> && DVp == DV && v_words % cpy_ne == 0 && v_words <= kv_words && (ncols*nbatch_fa) % 2 == 0;
+    constexpr int shared_kv_words = alias_KQ && v_words + kq_words > kv_words ? v_words + kq_words : kv_words;
+    __shared__ __align__(16) half2 KV_tmp[shared_kv_words];
+    __shared__ half KQ_storage[alias_KQ ? 1 : ncols * nbatch_fa];
+    // K is dead before the softmax writes KQ. Keep KQ outside the live V tile.
+    half * const KQ = alias_KQ ? reinterpret_cast<half *>(KV_tmp + v_words) : KQ_storage;
+#else
     __shared__ half2 KV_tmp[nbatch_fa * (nbatch_K/2 + cpy_ne) + DVp-DV];
     __shared__ half  KQ[ncols * nbatch_fa];
+#endif // defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
     __align__(16) half2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
 #else
     __shared__ float Q_tmp[ncols * DKQ];
