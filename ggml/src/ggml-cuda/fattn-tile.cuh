@@ -465,7 +465,7 @@ static __device__ __forceinline__ void flash_attn_tile_reduce_dpp(float (&x)[nco
 
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
-    bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_K>
+    bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, bool prefetch_mask, typename T_vec_dot, typename T_K>
 static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
         T_vec_dot   * const Q_tmp,
         const T_K   * const __restrict__ K_h2,
@@ -475,7 +475,12 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
         const int k_VKQ_sup,
         const int k_KQ_0,
         float * KQ_acc,
-        const int32_t * const __restrict__ rows) {
+        const int32_t * const __restrict__ rows,
+        const half * const __restrict__ mask,
+        const uint3 ne01,
+        const int stride_mask,
+        const int col_Q_0,
+        half * const mask_values) {
     constexpr int cpy_nb = 16;
     constexpr int cpy_ne = cpy_nb / 4;
 
@@ -504,6 +509,28 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
             (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
     }
     __syncthreads();
+
+#if defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (prefetch_mask) {
+        // Issue mask loads after the final K tile is published, before its DOT2 operations.
+        if (k_KQ_0 + nbatch_K == DKQ && (ncols2 > 1 || mask)) {
+#pragma unroll
+            for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                const int j = fastmodulo(col_Q_0 + (jc0 + (threadIdx.y / np)*cpw)/ncols2, ne01);
+#pragma unroll
+                for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
+                    const int i_KQ = i_KQ_0 + (threadIdx.y % np)*warp_size + threadIdx.x;
+                    if (!oob_check || i_KQ < k_VKQ_sup) {
+                        mask_values[(i_KQ_0/(np*warp_size))*cpw + jc0] = mask[int64_t(j)*stride_mask + k_VKQ_0 + i_KQ];
+                    }
+                }
+            }
+            asm volatile("" ::: "memory");
+        }
+    }
+#else
+    GGML_UNUSED_VARS(mask, ne01, stride_mask, col_Q_0, mask_values);
+#endif // defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
 
 #ifdef FAST_FP16_AVAILABLE
     static_assert((nbatch_K/2) % cpy_ne == 0, "bad nbatch_K");
@@ -608,17 +635,24 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
 
     float KQ_acc[nbatch_fa/(np*warp_size) * cpw] = {0.0f}; // Accumulators for KQ matrix multiplication.
 
+#if defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
+    constexpr bool prefetch_mask = !use_sparse && !bias_indexed && !use_logit_softcap && std::is_same_v<T_K, half2> && std::is_same_v<T_V, half2>;
+#else
+    constexpr bool prefetch_mask = false;
+#endif // defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
+    half mask_values[prefetch_mask ? nbatch_fa/(np*warp_size)*cpw : 1];
+
     // KQ = K @ Q matrix multiplication:
     constexpr int nbatch_K_last = DKQ % nbatch_K;
 #pragma unroll
     for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
-        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>(
-            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
+        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, prefetch_mask>(
+            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows, mask, ne01, stride_mask, col_Q_0, mask_values);
     }
     if (nbatch_K_last > 0) {
         constexpr int k_KQ_0 = DKQ - nbatch_K_last;
-        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, bias_indexed, use_sparse>(
-            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
+        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, bias_indexed, use_sparse, prefetch_mask>(
+            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows, mask, ne01, stride_mask, col_Q_0, mask_values);
     }
 
 #if defined(GCN5) && defined(__HIP_DEVICE_COMPILE__)
@@ -648,7 +682,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
                 if (bias_indexed || ncols2 > 1 || mask) {
                     const int k = use_sparse ? rows[k_VKQ_0 + i_KQ] : k_VKQ_0 + i_KQ;
                     __builtin_assume(k >= 0); // avoid sign extension and register spills on RDNA
-                    const float m = __half2float(mask[int64_t(j)*stride_mask + k]);
+                    const float m = prefetch_mask ? __half2float(mask_values[(i_KQ_0/(np*warp_size))*cpw + jc0]) : __half2float(mask[int64_t(j)*stride_mask + k]);
                     KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += slope*(bias_indexed ? bias.add(m, j, k) : m);
                 }
 
