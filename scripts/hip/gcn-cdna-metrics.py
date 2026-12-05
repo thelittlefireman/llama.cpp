@@ -98,7 +98,7 @@ def demangle_names(names):
 
 def parse_remarks(filepath):
     path = Path(filepath)
-    files = sorted(path.rglob('*.opt.yaml')) if path.is_dir() else [path] if path.is_file() else []
+    files = sorted(path.rglob('*.opt*.yaml')) if path.is_dir() else [path] if path.is_file() else []
     if not files:
         raise ValueError(f'No optimization records found in {filepath}')
 
@@ -394,7 +394,7 @@ def main():
     parser = argparse.ArgumentParser(description='Check HIP kernel resource usage and generate reports')
     commands = parser.add_subparsers(dest='command', required=True)
     vgpr = commands.add_parser('vgpr', help='check the 256 VGPR limit')
-    vgpr.add_argument('records', help='directory of Clang .opt.yaml files')
+    vgpr.add_argument('records', help='directory of Clang optimization record YAML files')
     compare = commands.add_parser('compare', help='compare occupancy and register spills')
     compare.add_argument('baseline_log', help='baseline optimization records')
     compare.add_argument('pr_log', help='PR optimization records')

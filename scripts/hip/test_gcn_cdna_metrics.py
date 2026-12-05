@@ -57,6 +57,14 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(data['_Zkernel128']['vgpr_spill'], [0])
         self.assertEqual(data['_Zkernel64']['location'], 'wkv.cu:69')
 
+    def test_linker_optimization_records(self):
+        write_records(self.pr, 'kernel.opt.yaml', {})
+        write_records(self.pr, 'kernel.img.opt.ld.yaml', {'kernel': {'NumVGPR': 2, 'Occupancy': 10, 'VGPRSpill': 0, 'SGPRSpill': 0}})
+        data = metrics.parse_remarks(self.pr)
+        self.assertEqual(data['kernel']['vgpr_usage'], [(2, 0)])
+        self.assertEqual(data['kernel']['occupancy'], [10])
+        self.assertEqual(data['kernel']['sgpr_spill'], [0])
+
     def test_vgpr_limit_and_allowlist(self):
         write_records(self.pr, 'kernels.opt.yaml', {'bad': {'NumVGPR': 255, 'VGPRSpill': 2},
                                                     'allowed': {'NumVGPR': 256, 'VGPRSpill': 4},
