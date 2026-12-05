@@ -33,7 +33,9 @@ jobs:
         id: depends
         run: |
           apt-get update
-          apt-get install -y build-essential git cmake llvm ccache rocblas-dev hipblas-dev libssl-dev python3 python3-venv python3-pip python3-yaml jq
+          apt-get install -y build-essential git cmake llvm ccache libssl-dev python3 python3-venv python3-pip python3-yaml jq
+          # ROCm Core SDK combines rocBLAS and hipBLAS development files in one package.
+          apt-get install -y --no-upgrade amdrocm-blas-dev10.2
 
       - name: Clone
         id: checkout
