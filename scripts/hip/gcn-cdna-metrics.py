@@ -105,6 +105,7 @@ def parse_remarks(filepath):
     functions = defaultdict(lambda: {'vgprs': [], 'occupancy': [], 'vgpr_spill': [], 'sgpr_spill': [], 'vgpr_usage': [], 'location': ''})
     for file in files:
         vgpr_records: dict[str, dict[str, int]] = defaultdict(dict)
+        linker_records: dict[str, dict[str, int]] = defaultdict(dict)
         with file.open('r') as f:
             for remark in yaml.load_all(f, Loader=RemarkLoader):
                 if not isinstance(remark, dict) or remark.get('Pass') != 'kernel-resource-usage':
@@ -122,6 +123,15 @@ def parse_remarks(filepath):
                     value = int(values[0])
                 except (TypeError, ValueError) as exc:
                     raise ValueError(f'Invalid {key} value for {name} in {file}') from exc
+                # LLVM's linker may emit identical resource remarks more than once.
+                # Reject conflicting values rather than pairing unrelated VGPR counts.
+                if file.name.endswith('.opt.ld.yaml'):
+                    record = linker_records[name]
+                    if key in record:
+                        if record[key] != value:
+                            raise ValueError(f'Conflicting {key} remark for {name} in {file}')
+                        continue
+                    record[key] = value
                 cast(list[int], functions[name][REMARK_NAMES[key]]).append(value)
                 if key in ('NumVGPR', 'VGPRSpill'):
                     record = vgpr_records[name]

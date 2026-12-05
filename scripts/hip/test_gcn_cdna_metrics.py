@@ -65,6 +65,28 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(data['kernel']['occupancy'], [10])
         self.assertEqual(data['kernel']['sgpr_spill'], [0])
 
+    def test_identical_linker_remarks_are_deduplicated(self):
+        path = write_records(self.pr, 'kernel.img.opt.ld.yaml', {'kernel': {'NumVGPR': 256, 'Occupancy': 4, 'VGPRSpill': 1, 'SGPRSpill': 0}})
+        path.write_text(path.read_text() * 2)
+        data = metrics.parse_remarks(self.pr)
+        self.assertEqual(data['kernel']['vgpr_usage'], [(256, 1)])
+        self.assertEqual(data['kernel']['vgprs'], [256])
+        self.assertEqual(data['kernel']['vgpr_spill'], [1])
+        self.assertEqual(data['kernel']['sgpr_spill'], [0])
+        self.assertEqual(data['kernel']['occupancy'], [4])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(metrics.check_vgpr(data, 'PR'), 1)
+
+    def test_conflicting_linker_remarks_fail(self):
+        for key in metrics.REMARK_NAMES:
+            with self.subTest(key=key):
+                path = write_records(self.pr, 'kernel.img.opt.ld.yaml', {'kernel': {key: 1}})
+                first = path.read_text()
+                write_records(self.pr, path.name, {'kernel': {key: 2}})
+                path.write_text(first + path.read_text())
+                with self.assertRaisesRegex(ValueError, f'Conflicting {key} remark for kernel'):
+                    metrics.parse_remarks(self.pr)
+
     def test_vgpr_limit_and_allowlist(self):
         write_records(self.pr, 'kernels.opt.yaml', {'bad': {'NumVGPR': 255, 'VGPRSpill': 2},
                                                     'allowed': {'NumVGPR': 256, 'VGPRSpill': 4},
