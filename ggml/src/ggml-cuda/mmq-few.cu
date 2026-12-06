@@ -1687,7 +1687,7 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
         if (x_scale && ggml_nelements(x_scale) == 1) {
             return false;
         }
-        return mmq_few_dp4a::ggml_cuda_should_use_mmq_few(src0, src1, ids);
+        return mmq_few_dp4a::ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
     }
 #endif // defined(GGML_USE_HIP)
 

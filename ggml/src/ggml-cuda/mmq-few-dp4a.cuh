@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mmid.cuh"
 #include "quantize.cuh"
 #include "vecdotq.cuh"
 
@@ -256,16 +257,35 @@ static __device__ __forceinline__ float mmq_few_vec_dot_nvfp4(
     return sum;
 }
 
-template <ggml_type type>
+template <ggml_type type, bool has_ids>
 static __global__ void mul_mat_q_few(
         const char * x, const block_q8_1 * y, float * dst,
-        const int64_t nblocks, const int64_t stride_y, const int64_t stride_dst, const int ncols) {
+        const int64_t nblocks, const int64_t stride_y, const int64_t stride_dst, const int ncols,
+        const int32_t * ids_src1, const int32_t * ids_dst, const ggml_cuda_mm_id_tile_spec * tile_spec,
+        const int64_t stride_row_x, const int64_t stride_expert_x, const int64_t stride_token_dst, const int n_expert_used) {
 #if defined(GCN)
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr int qi = ggml_cuda_type_traits<type>::qi;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int64_t row = blockIdx.x;
-    const int col = ncols_tile*blockIdx.y;
+    int col = ncols_tile*blockIdx.y;
+    int col_end = ncols;
+    int cols_y[ncols_tile];
+    if constexpr (has_ids) {
+        const ggml_cuda_mm_id_tile_spec tile = tile_spec[blockIdx.y];
+        if (tile.col_low >= tile.col_high) {
+            return;
+        }
+        col = tile.col_low;
+        col_end = tile.col_high;
+        x += tile.expert*stride_expert_x;
+#pragma unroll
+        for (int j = 0; j < ncols_tile; ++j) {
+            if (col + j < col_end) {
+                cols_y[j] = ids_src1[col + j];
+            }
+        }
+    }
     const int tid = threadIdx.x;
     const int iqs = vdr*(tid % (qi/vdr));
     float sum[ncols_tile] = {0.0f};
@@ -276,7 +296,7 @@ static __global__ void mul_mat_q_few(
         const int scale_idx = (bq8_offset/2) & 1;
         const uint32_t hi = (uint32_t) -(int32_t) (bq8_offset/2 >= 2);
         for (int64_t kbx = tid/(qi/vdr); kbx < nblocks; kbx += vdr*warp_size/qi) {
-            const block_q4_K * bx = (const block_q4_K *) (x + row*nblocks*sizeof(block_q4_K)) + kbx;
+            const block_q4_K * bx = (const block_q4_K *) (x + row*(has_ids ? stride_row_x : nblocks*sizeof(block_q4_K))) + kbx;
             const int * q4 = (const int *) (bx->qs + 16*bq8_offset + 4*iqs8);
             const int q0 = q4[0];
             const int q1 = q4[4];
@@ -299,9 +319,9 @@ static __global__ void mul_mat_q_few(
             const float2 dm = __half22float2(bx->dm);
 #pragma unroll
             for (int j = 0; j < ncols_tile; ++j) {
-                if (col + j < ncols) {
+                if (col + j < col_end) {
                     sum[j] += mmq_few_vec_dot_q4_K(v0, v1, sc, m, dm,
-                        y + (col + j)*stride_y + kbx*(QK_K/QK8_1), bq8_offset, iqs8);
+                        y + (has_ids ? cols_y[j] : col + j)*stride_y + kbx*(QK_K/QK8_1), bq8_offset, iqs8);
                 }
             }
         }
@@ -310,7 +330,7 @@ static __global__ void mul_mat_q_few(
         const int scale_offset = (QI6_K/4)*(iqs/(QI6_K/2)) + (iqs % (QI6_K/2))/(QI6_K/8);
         const int vh_shift = 2*((iqs % (QI6_K/2))/(QI6_K/4));
         for (int64_t kbx = tid/(qi/vdr); kbx < nblocks; kbx += vdr*warp_size/qi) {
-            const block_q6_K * bx = (const block_q6_K *) (x + row*nblocks*sizeof(block_q6_K)) + kbx;
+            const block_q6_K * bx = (const block_q6_K *) (x + row*(has_ids ? stride_row_x : nblocks*sizeof(block_q6_K))) + kbx;
             int vl[VDR_Q6_K_Q8_1_MMVQ];
             int vh[VDR_Q6_K_Q8_1_MMVQ];
 #pragma unroll
@@ -322,9 +342,9 @@ static __global__ void mul_mat_q_few(
             const float d = __half2float(bx->d);
 #pragma unroll
             for (int j = 0; j < ncols_tile; ++j) {
-                if (col + j < ncols) {
+                if (col + j < col_end) {
                     sum[j] += mmq_few_vec_dot_q6_K(vl, vh, scales, d,
-                        y + (col + j)*stride_y + kbx*(QK_K/QK8_1), bq8_offset, iqs % QI8_1);
+                        y + (has_ids ? cols_y[j] : col + j)*stride_y + kbx*(QK_K/QK8_1), bq8_offset, iqs % QI8_1);
                 }
             }
         }
@@ -332,7 +352,7 @@ static __global__ void mul_mat_q_few(
 
         const int iqs8 = iqs % QI8_1;
         for (int64_t kbx = tid/(qi/vdr); kbx < nblocks; kbx += vdr*warp_size/qi) {
-            const block_q8_0 * bx = (const block_q8_0 *) (x + row*nblocks*sizeof(block_q8_0)) + kbx;
+            const block_q8_0 * bx = (const block_q8_0 *) (x + row*(has_ids ? stride_row_x : nblocks*sizeof(block_q8_0))) + kbx;
             int v[VDR_Q8_0_Q8_1_MMVQ];
 #pragma unroll
             for (int j = 0; j < VDR_Q8_0_Q8_1_MMVQ; ++j) {
@@ -341,9 +361,9 @@ static __global__ void mul_mat_q_few(
             const float d = __half2float(bx->d);
 #pragma unroll
             for (int j = 0; j < ncols_tile; ++j) {
-                if (col + j < ncols) {
+                if (col + j < col_end) {
                     sum[j] += mmq_few_vec_dot_q8_0(v, d,
-                        y + (col + j)*stride_y + kbx*(QK8_0/QK8_1), iqs8);
+                        y + (has_ids ? cols_y[j] : col + j)*stride_y + kbx*(QK8_0/QK8_1), iqs8);
                 }
             }
         }
@@ -352,7 +372,7 @@ static __global__ void mul_mat_q_few(
         const int iqs8 = iqs % QI8_1;
         const int sc_shift = 8*(iqs8/(QI8_1/2)) + 4*(iqs/(QI3_K/2));
         for (int64_t kbx = tid/(qi/vdr); kbx < nblocks; kbx += vdr*warp_size/qi) {
-            const block_q3_K * bx = (const block_q3_K *) (x + row*nblocks*sizeof(block_q3_K)) + kbx;
+            const block_q3_K * bx = (const block_q3_K *) (x + row*(has_ids ? stride_row_x : nblocks*sizeof(block_q3_K))) + kbx;
             int vl[VDR_Q3_K_Q8_1_MMVQ];
             int vh[VDR_Q3_K_Q8_1_MMVQ];
 #pragma unroll
@@ -368,9 +388,9 @@ static __global__ void mul_mat_q_few(
             const float d = bx->d;
 #pragma unroll
             for (int j = 0; j < ncols_tile; ++j) {
-                if (col + j < ncols) {
+                if (col + j < col_end) {
                     sum[j] += mmq_few_vec_dot_q3_K(vl, vh, scales, d,
-                        y + (col + j)*stride_y + kbx*(QK_K/QK8_1), bq8_offset, iqs8);
+                        y + (has_ids ? cols_y[j] : col + j)*stride_y + kbx*(QK_K/QK8_1), bq8_offset, iqs8);
                 }
             }
         }
@@ -380,7 +400,7 @@ static __global__ void mul_mat_q_few(
         const int scale_idx = (bq8_offset/2) & 1;
         const uint32_t hi = (uint32_t) -(int32_t) (bq8_offset/2 >= 2);
         for (int64_t kbx = tid/(qi/vdr); kbx < nblocks; kbx += vdr*warp_size/qi) {
-            const block_q5_K * bx = (const block_q5_K *) (x + row*nblocks*sizeof(block_q5_K)) + kbx;
+            const block_q5_K * bx = (const block_q5_K *) (x + row*(has_ids ? stride_row_x : nblocks*sizeof(block_q5_K))) + kbx;
             const int * ql = (const int *) (bx->qs + 16*bq8_offset + 4*iqs8);
             const int * qh = (const int *) (bx->qh + 4*iqs8);
             int vl[2];
@@ -401,9 +421,9 @@ static __global__ void mul_mat_q_few(
             const float2 dm = __half22float2(bx->dm);
 #pragma unroll
             for (int j = 0; j < ncols_tile; ++j) {
-                if (col + j < ncols) {
+                if (col + j < col_end) {
                     sum[j] += mmq_few_vec_dot_q5_K(vl, vh, sc, m, dm,
-                        y + (col + j)*stride_y + kbx*(QK_K/QK8_1), bq8_offset, iqs8);
+                        y + (has_ids ? cols_y[j] : col + j)*stride_y + kbx*(QK_K/QK8_1), bq8_offset, iqs8);
                 }
             }
         }
@@ -411,7 +431,7 @@ static __global__ void mul_mat_q_few(
 
         const int iqs8 = iqs % QI8_1;
         for (int64_t kbx = tid/(qi/vdr); kbx < nblocks; kbx += vdr*warp_size/qi) {
-            const block_iq4_nl * bx = (const block_iq4_nl *) (x + row*nblocks*sizeof(block_iq4_nl)) + kbx;
+            const block_iq4_nl * bx = (const block_iq4_nl *) (x + row*(has_ids ? stride_row_x : nblocks*sizeof(block_iq4_nl))) + kbx;
             int v0[VDR_IQ4_NL_Q8_1_MMVQ];
             int v1[VDR_IQ4_NL_Q8_1_MMVQ];
 #pragma unroll
@@ -423,16 +443,16 @@ static __global__ void mul_mat_q_few(
             const float d = __half2float(bx->d);
 #pragma unroll
             for (int j = 0; j < ncols_tile; ++j) {
-                if (col + j < ncols) {
+                if (col + j < col_end) {
                     sum[j] += mmq_few_vec_dot_table(v0, v1, 1, d,
-                        y + (col + j)*stride_y + kbx*(QK4_NL/QK8_1), iqs8);
+                        y + (has_ids ? cols_y[j] : col + j)*stride_y + kbx*(QK4_NL/QK8_1), iqs8);
                 }
             }
         }
     } else if constexpr (type == GGML_TYPE_IQ4_XS) {
 
         for (int64_t kbx = tid/(qi/vdr); kbx < nblocks; kbx += vdr*warp_size/qi) {
-            const block_iq4_xs * bx = (const block_iq4_xs *) (x + row*nblocks*sizeof(block_iq4_xs)) + kbx;
+            const block_iq4_xs * bx = (const block_iq4_xs *) (x + row*(has_ids ? stride_row_x : nblocks*sizeof(block_iq4_xs))) + kbx;
             int v0[4];
             int v1[4];
 #pragma unroll
@@ -445,16 +465,16 @@ static __global__ void mul_mat_q_few(
             const float d = __half2float(bx->d);
 #pragma unroll
             for (int j = 0; j < ncols_tile; ++j) {
-                if (col + j < ncols) {
+                if (col + j < col_end) {
                     sum[j] += mmq_few_vec_dot_table(v0, v1, ls - 32, d,
-                        y + (col + j)*stride_y + kbx*(QK_K/QK8_1) + iqs/4, 0);
+                        y + (has_ids ? cols_y[j] : col + j)*stride_y + kbx*(QK_K/QK8_1) + iqs/4, 0);
                 }
             }
         }
     } else if constexpr (type == GGML_TYPE_IQ3_S) {
 
         for (int64_t kbx = tid/(qi/vdr); kbx < nblocks; kbx += vdr*warp_size/qi) {
-            const block_iq3_s * bx = (const block_iq3_s *) (x + row*nblocks*sizeof(block_iq3_s)) + kbx;
+            const block_iq3_s * bx = (const block_iq3_s *) (x + row*(has_ids ? stride_row_x : nblocks*sizeof(block_iq3_s))) + kbx;
             const int2 qs_packed = make_int2(get_int_b2(bx->qs, iqs + 0), get_int_b2(bx->qs, iqs + 1));
             const uint8_t * qs = (const uint8_t *) &qs_packed;
             const int qh = bx->qh[iqs/2];
@@ -476,16 +496,16 @@ static __global__ void mul_mat_q_few(
             const float d = __half2float(bx->d);
 #pragma unroll
             for (int j = 0; j < ncols_tile; ++j) {
-                if (col + j < ncols) {
+                if (col + j < col_end) {
                     sum[j] += mmq_few_vec_dot_iq3_s(grid_l, grid_h, ls, d,
-                        y + (col + j)*stride_y + kbx*(QK_K/QK8_1) + iqs/2);
+                        y + (has_ids ? cols_y[j] : col + j)*stride_y + kbx*(QK_K/QK8_1) + iqs/2);
                 }
             }
         }
     } else if constexpr (type == GGML_TYPE_Q4_0) {
 
         for (int64_t kbx = tid/(qi/vdr); kbx < nblocks; kbx += vdr*warp_size/qi) {
-            const block_q4_0 * bx = (const block_q4_0 *) (x + row*nblocks*sizeof(block_q4_0)) + kbx;
+            const block_q4_0 * bx = (const block_q4_0 *) (x + row*(has_ids ? stride_row_x : nblocks*sizeof(block_q4_0))) + kbx;
             int v[VDR_Q4_0_Q8_1_MMVQ];
 #pragma unroll
             for (int i = 0; i < VDR_Q4_0_Q8_1_MMVQ; ++i) {
@@ -494,16 +514,16 @@ static __global__ void mul_mat_q_few(
             const float d = __half2float(bx->d);
 #pragma unroll
             for (int j = 0; j < ncols_tile; ++j) {
-                if (col + j < ncols) {
+                if (col + j < col_end) {
                     sum[j] += mmq_few_vec_dot_q4_0(v, d,
-                        y + (col + j)*stride_y + kbx*(QK4_0/QK8_1), iqs);
+                        y + (has_ids ? cols_y[j] : col + j)*stride_y + kbx*(QK4_0/QK8_1), iqs);
                 }
             }
         }
     } else if constexpr (type == GGML_TYPE_Q4_1) {
 
         for (int64_t kbx = tid/(qi/vdr); kbx < nblocks; kbx += vdr*warp_size/qi) {
-            const block_q4_1 * bx = (const block_q4_1 *) (x + row*nblocks*sizeof(block_q4_1)) + kbx;
+            const block_q4_1 * bx = (const block_q4_1 *) (x + row*(has_ids ? stride_row_x : nblocks*sizeof(block_q4_1))) + kbx;
             int v[VDR_Q4_1_Q8_1_MMVQ];
 #pragma unroll
             for (int i = 0; i < VDR_Q4_1_Q8_1_MMVQ; ++i) {
@@ -512,16 +532,16 @@ static __global__ void mul_mat_q_few(
             const float2 dm = __half22float2(bx->dm);
 #pragma unroll
             for (int j = 0; j < ncols_tile; ++j) {
-                if (col + j < ncols) {
+                if (col + j < col_end) {
                     sum[j] += mmq_few_vec_dot_q4_1(v, dm,
-                        y + (col + j)*stride_y + kbx*(QK4_1/QK8_1), iqs);
+                        y + (has_ids ? cols_y[j] : col + j)*stride_y + kbx*(QK4_1/QK8_1), iqs);
                 }
             }
         }
     } else if constexpr (type == GGML_TYPE_Q5_0) {
 
         for (int64_t kbx = tid/(qi/vdr); kbx < nblocks; kbx += vdr*warp_size/qi) {
-            const block_q5_0 * bx = (const block_q5_0 *) (x + row*nblocks*sizeof(block_q5_0)) + kbx;
+            const block_q5_0 * bx = (const block_q5_0 *) (x + row*(has_ids ? stride_row_x : nblocks*sizeof(block_q5_0))) + kbx;
             int vl[VDR_Q5_0_Q8_1_MMVQ];
             int vh[VDR_Q5_0_Q8_1_MMVQ];
 #pragma unroll
@@ -532,16 +552,16 @@ static __global__ void mul_mat_q_few(
             const float d = __half2float(bx->d);
 #pragma unroll
             for (int j = 0; j < ncols_tile; ++j) {
-                if (col + j < ncols) {
+                if (col + j < col_end) {
                     sum[j] += mmq_few_vec_dot_q5_0(vl, vh, d,
-                        y + (col + j)*stride_y + kbx*(QK5_0/QK8_1), iqs);
+                        y + (has_ids ? cols_y[j] : col + j)*stride_y + kbx*(QK5_0/QK8_1), iqs);
                 }
             }
         }
     } else if constexpr (type == GGML_TYPE_Q5_1) {
 
         for (int64_t kbx = tid/(qi/vdr); kbx < nblocks; kbx += vdr*warp_size/qi) {
-            const block_q5_1 * bx = (const block_q5_1 *) (x + row*nblocks*sizeof(block_q5_1)) + kbx;
+            const block_q5_1 * bx = (const block_q5_1 *) (x + row*(has_ids ? stride_row_x : nblocks*sizeof(block_q5_1))) + kbx;
             int vl[VDR_Q5_1_Q8_1_MMVQ];
             int vh[VDR_Q5_1_Q8_1_MMVQ];
 #pragma unroll
@@ -552,9 +572,9 @@ static __global__ void mul_mat_q_few(
             const float2 dm = __half22float2(bx->dm);
 #pragma unroll
             for (int j = 0; j < ncols_tile; ++j) {
-                if (col + j < ncols) {
+                if (col + j < col_end) {
                     sum[j] += mmq_few_vec_dot_q5_1(vl, vh, dm,
-                        y + (col + j)*stride_y + kbx*(QK5_1/QK8_1), iqs);
+                        y + (has_ids ? cols_y[j] : col + j)*stride_y + kbx*(QK5_1/QK8_1), iqs);
                 }
             }
         }
@@ -564,7 +584,7 @@ static __global__ void mul_mat_q_few(
         const int iqs8 = iqs % QI8_1;
         const int sc_shift = 8*(iqs8/(QI8_1/2));
         for (int64_t kbx = tid/(qi/vdr); kbx < nblocks; kbx += vdr*warp_size/qi) {
-            const block_q2_K * bx = (const block_q2_K *) (x + row*nblocks*sizeof(block_q2_K)) + kbx;
+            const block_q2_K * bx = (const block_q2_K *) (x + row*(has_ids ? stride_row_x : nblocks*sizeof(block_q2_K))) + kbx;
             int v[VDR_Q2_K_Q8_1_MMVQ];
 #pragma unroll
             for (int j = 0; j < VDR_Q2_K_Q8_1_MMVQ; ++j) {
@@ -576,16 +596,16 @@ static __global__ void mul_mat_q_few(
             const float2 dm = __half22float2(bx->dm);
 #pragma unroll
             for (int j = 0; j < ncols_tile; ++j) {
-                if (col + j < ncols) {
+                if (col + j < col_end) {
                     sum[j] += mmq_few_vec_dot_q2_K(v, scales, dm,
-                        y + (col + j)*stride_y + kbx*(QK_K/QK8_1), bq8_offset, iqs8);
+                        y + (has_ids ? cols_y[j] : col + j)*stride_y + kbx*(QK_K/QK8_1), bq8_offset, iqs8);
                 }
             }
         }
     } else if constexpr (type == GGML_TYPE_MXFP4) {
 
         for (int64_t kbx = tid/(qi/vdr); kbx < nblocks; kbx += vdr*warp_size/qi) {
-            const block_mxfp4 * bx = (const block_mxfp4 *) (x + row*nblocks*sizeof(block_mxfp4)) + kbx;
+            const block_mxfp4 * bx = (const block_mxfp4 *) (x + row*(has_ids ? stride_row_x : nblocks*sizeof(block_mxfp4))) + kbx;
             int v0[VDR_MXFP4_Q8_1_MMVQ];
             int v1[VDR_MXFP4_Q8_1_MMVQ];
 #pragma unroll
@@ -597,16 +617,16 @@ static __global__ void mul_mat_q_few(
             const float d = ggml_cuda_e8m0_to_fp32(bx->e) * 0.5f;
 #pragma unroll
             for (int j = 0; j < ncols_tile; ++j) {
-                if (col + j < ncols) {
+                if (col + j < col_end) {
                     sum[j] += mmq_few_vec_dot_table(v0, v1, 1, d,
-                        y + (col + j)*stride_y + kbx*(QK_MXFP4/QK8_1), iqs);
+                        y + (has_ids ? cols_y[j] : col + j)*stride_y + kbx*(QK_MXFP4/QK8_1), iqs);
                 }
             }
         }
     } else if constexpr (type == GGML_TYPE_NVFP4) {
         // NVFP4 blocks cover QK_NVFP4 values with a UE4M3 scale per 16-value sub-block
         for (int64_t kbx = tid/(qi/vdr); kbx < nblocks; kbx += vdr*warp_size/qi) {
-            const block_nvfp4 * bx = (const block_nvfp4 *) (x + row*nblocks*sizeof(block_nvfp4)) + kbx;
+            const block_nvfp4 * bx = (const block_nvfp4 *) (x + row*(has_ids ? stride_row_x : nblocks*sizeof(block_nvfp4))) + kbx;
             int2 v0[VDR_NVFP4_Q8_1_MMVQ/2];
             int2 v1[VDR_NVFP4_Q8_1_MMVQ/2];
             int sc[VDR_NVFP4_Q8_1_MMVQ/2];
@@ -619,9 +639,9 @@ static __global__ void mul_mat_q_few(
             }
 #pragma unroll
             for (int j = 0; j < ncols_tile; ++j) {
-                if (col + j < ncols) {
+                if (col + j < col_end) {
                     sum[j] += mmq_few_vec_dot_nvfp4(v0, v1, sc,
-                        y + (col + j)*stride_y + kbx*(QK_NVFP4/QK8_1), iqs);
+                        y + (has_ids ? cols_y[j] : col + j)*stride_y + kbx*(QK_NVFP4/QK8_1), iqs);
                 }
             }
         }
@@ -630,80 +650,118 @@ static __global__ void mul_mat_q_few(
 #pragma unroll
     for (int j = 0; j < ncols_tile; ++j) {
         sum[j] = warp_reduce_sum<warp_size>(sum[j]);
-        if (tid == 0 && col + j < ncols) {
-            dst[(col + j)*stride_dst + row] = sum[j];
+        if (tid == 0 && col + j < col_end) {
+            if constexpr (has_ids) {
+                const int entry = ids_dst[col + j];
+                dst[(entry / n_expert_used)*stride_token_dst + (entry % n_expert_used)*stride_dst + row] = sum[j];
+            } else {
+                dst[(col + j)*stride_dst + row] = sum[j];
+            }
         }
     }
 #else
-    GGML_UNUSED_VARS(x, y, dst, nblocks, stride_y, stride_dst, ncols);
+    GGML_UNUSED_VARS(x, y, dst, nblocks, stride_y, stride_dst, ncols, ids_src1, ids_dst, tile_spec, stride_row_x, stride_expert_x, stride_token_dst, n_expert_used);
     NO_DEVICE_CODE;
 #endif // defined(GCN)
 }
 
 template <ggml_type type>
 static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-        const block_q8_1 * y, const int64_t k_padded, cudaStream_t stream) {
+        const block_q8_1 * y, const int64_t k_padded, const int32_t * ids_src1, const int32_t * ids_dst,
+        const ggml_cuda_mm_id_tile_spec * tile_spec, const int ntiles, const int n_expert_used, cudaStream_t stream) {
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-    const dim3 blocks(src0->ne[1], (src1->ne[1] + ncols_tile - 1)/ncols_tile);
+    const int64_t nblocks = src0->ne[0]/ggml_cuda_type_traits<type>::qk;
     const dim3 threads(warp_size);
+    if (tile_spec) {
+        if constexpr (type != GGML_TYPE_NVFP4) {
+            const dim3 blocks(src0->ne[1], ntiles);
+            const ggml_cuda_kernel_launch_params params(blocks, threads, 0, stream);
+            ggml_cuda_kernel_launch(mul_mat_q_few<type, true>, params, (const char *) src0->data, y, (float *) dst->data,
+                nblocks, k_padded/QK8_1, dst->nb[1]/sizeof(float), (int) src1->ne[1], ids_src1, ids_dst, tile_spec,
+                (int64_t) src0->nb[1], (int64_t) src0->nb[2], (int64_t) (dst->nb[2]/sizeof(float)), n_expert_used);
+        } else {
+            GGML_ABORT("unsupported type for few-row MMQ with ids");
+        }
+        return;
+    }
+    const dim3 blocks(src0->ne[1], (src1->ne[1] + ncols_tile - 1)/ncols_tile);
     const ggml_cuda_kernel_launch_params params(blocks, threads, 0, stream);
-    ggml_cuda_kernel_launch(mul_mat_q_few<type>, params, (const char *) src0->data, y, (float *) dst->data,
-        src0->ne[0]/ggml_cuda_type_traits<type>::qk, k_padded/QK8_1, dst->nb[1]/sizeof(float), (int) src1->ne[1]);
+    ggml_cuda_kernel_launch(mul_mat_q_few<type, false>, params, (const char *) src0->data, y, (float *) dst->data,
+        nblocks, k_padded/QK8_1, dst->nb[1]/sizeof(float), (int) src1->ne[1], nullptr, nullptr, nullptr, 0, 0, 0, 0);
 }
 
 static void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
-    GGML_ASSERT(ids == nullptr && src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32);
     cudaStream_t stream = ctx.stream();
     const int64_t k_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<block_q8_1> y(ctx.pool(), src1->ne[1]*k_padded/QK8_1);
+    const int64_t n_tokens = ids ? ids->ne[1] : 1;
+    const int n_expert_used = ids ? (int) ids->ne[0] : 0;
+    const int64_t nentries = n_tokens*n_expert_used;
+    const int ntiles = ids ? (int) ((nentries + ncols_tile - 1)/ncols_tile + src0->ne[2]) : 0;
+
+    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool());
+    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool());
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool());
+    if (ids) {
+        ids_src1.alloc(nentries);
+        ids_dst.alloc(nentries);
+        tile_spec.alloc(ntiles);
+        // Use the packed Q8_1 row stride, not the original src1 token stride.
+        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
+            src0->ne[2], n_tokens, n_expert_used, src1->ne[1], ncols_tile, ids->nb[1]/sizeof(int32_t), src1->ne[1],
+            /*write_inverse =*/ false, (float *) dst->data, src0->ne[1], dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float), stream);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    ggml_cuda_pool_alloc<block_q8_1> y(ctx.pool(), n_tokens*src1->ne[1]*k_padded/QK8_1);
     quantize_row_q8_1_cuda(src1->data, src1->type, y.get(), src1->ne[0], src1->nb[1]/sizeof(float),
-        src1->nb[2]/sizeof(float), src1->nb[3]/sizeof(float), k_padded, src1->ne[1], 1, 1, stream);
+        src1->nb[2]/sizeof(float), src1->nb[3]/sizeof(float), k_padded, src1->ne[1], n_tokens, 1, stream);
 
     switch (src0->type) {
         case GGML_TYPE_Q4_K:
-            launch_mul_mat_q_few<GGML_TYPE_Q4_K>(src0, src1, dst, y.get(), k_padded, stream);
+            launch_mul_mat_q_few<GGML_TYPE_Q4_K>(src0, src1, dst, y.get(), k_padded, ids_src1.get(), ids_dst.get(), tile_spec.get(), ntiles, n_expert_used, stream);
             break;
         case GGML_TYPE_Q6_K:
-            launch_mul_mat_q_few<GGML_TYPE_Q6_K>(src0, src1, dst, y.get(), k_padded, stream);
+            launch_mul_mat_q_few<GGML_TYPE_Q6_K>(src0, src1, dst, y.get(), k_padded, ids_src1.get(), ids_dst.get(), tile_spec.get(), ntiles, n_expert_used, stream);
             break;
         case GGML_TYPE_Q8_0:
-            launch_mul_mat_q_few<GGML_TYPE_Q8_0>(src0, src1, dst, y.get(), k_padded, stream);
+            launch_mul_mat_q_few<GGML_TYPE_Q8_0>(src0, src1, dst, y.get(), k_padded, ids_src1.get(), ids_dst.get(), tile_spec.get(), ntiles, n_expert_used, stream);
             break;
         case GGML_TYPE_Q3_K:
-            launch_mul_mat_q_few<GGML_TYPE_Q3_K>(src0, src1, dst, y.get(), k_padded, stream);
+            launch_mul_mat_q_few<GGML_TYPE_Q3_K>(src0, src1, dst, y.get(), k_padded, ids_src1.get(), ids_dst.get(), tile_spec.get(), ntiles, n_expert_used, stream);
             break;
         case GGML_TYPE_Q5_K:
-            launch_mul_mat_q_few<GGML_TYPE_Q5_K>(src0, src1, dst, y.get(), k_padded, stream);
+            launch_mul_mat_q_few<GGML_TYPE_Q5_K>(src0, src1, dst, y.get(), k_padded, ids_src1.get(), ids_dst.get(), tile_spec.get(), ntiles, n_expert_used, stream);
             break;
         case GGML_TYPE_IQ4_NL:
-            launch_mul_mat_q_few<GGML_TYPE_IQ4_NL>(src0, src1, dst, y.get(), k_padded, stream);
+            launch_mul_mat_q_few<GGML_TYPE_IQ4_NL>(src0, src1, dst, y.get(), k_padded, ids_src1.get(), ids_dst.get(), tile_spec.get(), ntiles, n_expert_used, stream);
             break;
         case GGML_TYPE_IQ4_XS:
-            launch_mul_mat_q_few<GGML_TYPE_IQ4_XS>(src0, src1, dst, y.get(), k_padded, stream);
+            launch_mul_mat_q_few<GGML_TYPE_IQ4_XS>(src0, src1, dst, y.get(), k_padded, ids_src1.get(), ids_dst.get(), tile_spec.get(), ntiles, n_expert_used, stream);
             break;
         case GGML_TYPE_IQ3_S:
-            launch_mul_mat_q_few<GGML_TYPE_IQ3_S>(src0, src1, dst, y.get(), k_padded, stream);
+            launch_mul_mat_q_few<GGML_TYPE_IQ3_S>(src0, src1, dst, y.get(), k_padded, ids_src1.get(), ids_dst.get(), tile_spec.get(), ntiles, n_expert_used, stream);
             break;
         case GGML_TYPE_Q4_0:
-            launch_mul_mat_q_few<GGML_TYPE_Q4_0>(src0, src1, dst, y.get(), k_padded, stream);
+            launch_mul_mat_q_few<GGML_TYPE_Q4_0>(src0, src1, dst, y.get(), k_padded, ids_src1.get(), ids_dst.get(), tile_spec.get(), ntiles, n_expert_used, stream);
             break;
         case GGML_TYPE_Q4_1:
-            launch_mul_mat_q_few<GGML_TYPE_Q4_1>(src0, src1, dst, y.get(), k_padded, stream);
+            launch_mul_mat_q_few<GGML_TYPE_Q4_1>(src0, src1, dst, y.get(), k_padded, ids_src1.get(), ids_dst.get(), tile_spec.get(), ntiles, n_expert_used, stream);
             break;
         case GGML_TYPE_Q5_0:
-            launch_mul_mat_q_few<GGML_TYPE_Q5_0>(src0, src1, dst, y.get(), k_padded, stream);
+            launch_mul_mat_q_few<GGML_TYPE_Q5_0>(src0, src1, dst, y.get(), k_padded, ids_src1.get(), ids_dst.get(), tile_spec.get(), ntiles, n_expert_used, stream);
             break;
         case GGML_TYPE_Q5_1:
-            launch_mul_mat_q_few<GGML_TYPE_Q5_1>(src0, src1, dst, y.get(), k_padded, stream);
+            launch_mul_mat_q_few<GGML_TYPE_Q5_1>(src0, src1, dst, y.get(), k_padded, ids_src1.get(), ids_dst.get(), tile_spec.get(), ntiles, n_expert_used, stream);
             break;
         case GGML_TYPE_Q2_K:
-            launch_mul_mat_q_few<GGML_TYPE_Q2_K>(src0, src1, dst, y.get(), k_padded, stream);
+            launch_mul_mat_q_few<GGML_TYPE_Q2_K>(src0, src1, dst, y.get(), k_padded, ids_src1.get(), ids_dst.get(), tile_spec.get(), ntiles, n_expert_used, stream);
             break;
         case GGML_TYPE_MXFP4:
-            launch_mul_mat_q_few<GGML_TYPE_MXFP4>(src0, src1, dst, y.get(), k_padded, stream);
+            launch_mul_mat_q_few<GGML_TYPE_MXFP4>(src0, src1, dst, y.get(), k_padded, ids_src1.get(), ids_dst.get(), tile_spec.get(), ntiles, n_expert_used, stream);
             break;
         case GGML_TYPE_NVFP4:
-            launch_mul_mat_q_few<GGML_TYPE_NVFP4>(src0, src1, dst, y.get(), k_padded, stream);
+            launch_mul_mat_q_few<GGML_TYPE_NVFP4>(src0, src1, dst, y.get(), k_padded, ids_src1.get(), ids_dst.get(), tile_spec.get(), ntiles, n_expert_used, stream);
             break;
         default:
             GGML_ABORT("unsupported type for few-row MMQ");
@@ -777,15 +835,54 @@ static bool mmq_few_supported(const ggml_type type, const int64_t nrows, const i
     }
 }
 
-static bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids) {
+static bool mmq_few_id_supported(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_MXFP4:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
 #ifdef GGML_CUDA_FORCE_CUBLAS
-    GGML_UNUSED_VARS(src0, src1, ids);
+    GGML_UNUSED_VARS(src0, src1, ids, dst, cc);
     return false;
 #else
     const int64_t nrows = src0->ne[1];
     const int64_t ncols = src1->ne[1];
     const int64_t k = src0->ne[0];
-    return ids == nullptr && mmq_few_supported(src0->type, nrows, ncols, k) && src1->type == GGML_TYPE_F32 &&
+    if (ids) {
+        // Initial MoE crossover, to be tuned separately from dense few-row MMQ.
+        const int64_t n_tokens = ids->ne[1];
+        const int64_t n_expert_used = ids->ne[0];
+        return mmq_few_id_supported(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && ggml_is_matrix(ids) &&
+            n_tokens > get_mmvq_mmid_max_batch(src0->type, cc) && n_tokens <= 24 &&
+            n_expert_used > 0 && n_expert_used < (1 << 10) && src0->ne[2] >= n_expert_used && src0->ne[2] <= 1024 &&
+            k >= 256 && k <= 16384 && k % ggml_blck_size(src0->type) == 0 && src1->ne[0] == k && nrows > 0 && nrows <= 8192 &&
+            src0->ne[3] == 1 && src1->ne[3] == 1 && src1->ne[2] == n_tokens &&
+            ncols > 0 && ncols <= n_expert_used && n_expert_used % ncols == 0 &&
+            dst->ne[0] == nrows && dst->ne[1] == n_expert_used && dst->ne[2] == n_tokens && dst->ne[3] == 1 &&
+            src0->nb[0] == ggml_type_size(src0->type) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+            src0->nb[1] >= ggml_row_size(src0->type, k) && src0->nb[2]/src0->nb[1] >= (size_t) nrows &&
+            ggml_cuda_is_aligned(src0, 4) && ggml_cuda_is_aligned(src1, 4) && ggml_cuda_is_aligned(ids, 4) &&
+            ggml_is_contiguous(dst) && ids->nb[1]/sizeof(int32_t) <= (size_t) (INT_MAX/n_tokens);
+    }
+    return mmq_few_supported(src0->type, nrows, ncols, k) && src1->type == GGML_TYPE_F32 &&
         ncols >= 9 && ncols <= 24 && ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
         ggml_cuda_is_aligned(src0, 4) && ggml_cuda_is_aligned(src1, 4) &&

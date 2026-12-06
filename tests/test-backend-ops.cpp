@@ -14109,6 +14109,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, true,   72, 13, 2048));
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32,  4, 2, false, 202, 24,  512));
     }
+    // GCN few-row MMQ for MUL_MAT_ID: partial tiles, skipped slots and small K.
+    for (int64_t n : {4, 5, 9, 24, 25}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4, 2, true, 127, n, 512));
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 16, 4, false, 127, 13, 768, 129, true, true));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 64, 8, true, 129, 9, 512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 16, 4, false, 127, 9, 512));
     // Q4_K small-column matmul: partial tiles and dispatch boundaries
     for (int64_t n : {8, 9, 10, 11, 12, 13, 23, 24, 25}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 127, n, 2048, {1, 1}, {1, 1}));
