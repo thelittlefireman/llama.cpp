@@ -560,16 +560,20 @@ static __global__ __launch_bounds__(256, TOKENS_PER_BLOCK == 32 ? 2 : 4) void li
         }
     };
 
-    load_tile(start_kv);
-    for (int off = 0; off < K_VECS_PER_BLOCK && start_kv + off < n_kv; off += K_TILE) {
+    auto store_tile = [&]() {
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             k_shared[k_row + j*(K_TILE/2)][k_col] = next[j];
         }
-        __syncthreads();
+    };
 
+    load_tile(start_kv);
+    store_tile();
+    __syncthreads();
+    for (int off = 0; off < K_VECS_PER_BLOCK && start_kv + off < n_kv; off += K_TILE) {
+        const bool has_next = off + K_TILE < K_VECS_PER_BLOCK && start_kv + off + K_TILE < n_kv;
         // Start the next global loads before consuming the current LDS tile.
-        if (off + K_TILE < K_VECS_PER_BLOCK && start_kv + off + K_TILE < n_kv) {
+        if (has_next) {
             load_tile(start_kv + off + K_TILE);
         }
 
@@ -615,8 +619,11 @@ static __global__ __launch_bounds__(256, TOKENS_PER_BLOCK == 32 ? 2 : 4) void li
                 }
             }
         }
-        // All score reads must complete before the next tile can overwrite them.
-        __syncthreads();
+        if (has_next) {
+            store_tile();
+            // The score flush and key staging must finish before the next iteration.
+            __syncthreads();
+        }
     }
 }
 #endif // defined(GGML_USE_HIP)
