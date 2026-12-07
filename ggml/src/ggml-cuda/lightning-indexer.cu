@@ -628,7 +628,6 @@ static __global__ __launch_bounds__(256, TOKENS_PER_BLOCK == 32 ? 2 : 4) void li
 }
 #endif // defined(GGML_USE_HIP)
 
-
 #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
     if (K->type == (type_K)) {                                                              \
         lightning_indexer_kernel<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K> \
@@ -697,7 +696,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (GGML_CUDA_CC_IS_GCN(cc) && n_embd == 128 && n_head == 4 && n_batch >= 16 && n_kv >= 128 &&
             (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_Q8_0)) {
         const int tokens_per_block = n_batch >= 32 ? 32 : 16;
-        const dim3 grid((n_kv + 127)/128, (n_batch + tokens_per_block - 1)/tokens_per_block, n_stream);
+        const dim3 grid((n_kv - 1)/128 + 1, (n_batch - 1)/tokens_per_block + 1, n_stream);
 #define LIGHTNING_INDEXER_GCN_LAUNCH(tokens, type_K) \
         lightning_indexer_kernel_tile_gcn<tokens, type_K><<<grid, 256, 0, ctx.stream()>>>( \
             q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, \
