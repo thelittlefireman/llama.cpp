@@ -486,6 +486,142 @@ static __global__ void lightning_indexer_kernel_tile(
     }
 }
 
+#if defined(GGML_USE_HIP)
+// Keep the key rounding of the existing tile kernel, but widen each key only once before sharing it.
+template <ggml_type TYPE_K>
+static __device__ __forceinline__ float4 lightning_indexer_load_key_gcn(const char * k_row, int c4) {
+    if constexpr (TYPE_K == GGML_TYPE_F16) {
+        const half2 * k = (const half2 *) k_row;
+        const float2 lo = __half22float2(k[2*c4 + 0]);
+        const float2 hi = __half22float2(k[2*c4 + 1]);
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
+    } else {
+        float4 v;
+        if constexpr (TYPE_K == GGML_TYPE_F32) {
+            v = ((const float4 *) k_row)[c4];
+        } else {
+            constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
+            dequantize_k(k_row, &v, c4*4);
+        }
+        const float2 lo = __half22float2(make_half2(v.x, v.y));
+        const float2 hi = __half22float2(make_half2(v.z, v.w));
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
+    }
+}
+
+template <int TOKENS_PER_BLOCK, ggml_type TYPE_K>
+static __global__ __launch_bounds__(256, TOKENS_PER_BLOCK == 32 ? 2 : 4) void lightning_indexer_kernel_tile_gcn(
+        const float * Q, const char * K, const float * W, const half * M, float * dst,
+        int64_t n_batch, int64_t n_kv,
+        size_t nb1, size_t nb3, size_t nbq1, size_t nbq2, size_t nbq3,
+        size_t nbk2, size_t nbk3, size_t nbw1, size_t nbw3,
+        size_t nbm1, size_t nbm3, int64_t nem3) {
+    constexpr int THREADS_PER_BLOCK = 256;
+    constexpr int K_VECS_PER_BLOCK = 128;
+    constexpr int K_TILE = 16;
+    constexpr int LANES = THREADS_PER_BLOCK / TOKENS_PER_BLOCK;
+    constexpr int N_EMBD = 128;
+    constexpr int N_HEAD = 4;
+    constexpr int Q_PER_LANE = N_EMBD / LANES;
+
+    const int tid = threadIdx.x;
+    const int row = tid / LANES;
+    const int lane = tid % LANES;
+    const int64_t i_batch = int64_t(blockIdx.y)*TOKENS_PER_BLOCK + row;
+    const int64_t i_stream = blockIdx.z;
+    const int64_t start_kv = int64_t(blockIdx.x)*K_VECS_PER_BLOCK;
+    const bool live = i_batch < n_batch;
+
+    __shared__ float4 k_shared[K_TILE][N_EMBD/4];
+    __shared__ float scores[TOKENS_PER_BLOCK][K_TILE + 1];
+
+    float q[N_HEAD][Q_PER_LANE];
+    float w[N_HEAD];
+#pragma unroll
+    for (int h = 0; h < N_HEAD; ++h) {
+        const float * q_row = live ? (const float *) ((const char *) Q + h*nbq1 + i_batch*nbq2 + i_stream*nbq3) : nullptr;
+#pragma unroll
+        for (int j = 0; j < Q_PER_LANE; ++j) {
+            q[h][j] = live ? q_row[j*LANES + lane] : 0.0f;
+        }
+        w[h] = live ? ((const float *) ((const char *) W + i_batch*nbw1 + i_stream*nbw3))[h] : 0.0f;
+    }
+
+    const int k_row = tid / (N_EMBD/4);
+    const int k_col = tid % (N_EMBD/4);
+    const char * k_stream = K + i_stream*nbk3;
+    float4 next[2];
+
+    auto load_tile = [&](int64_t base) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int64_t i_kv = base + k_row + j*(K_TILE/2);
+            next[j] = i_kv < n_kv ? lightning_indexer_load_key_gcn<TYPE_K>(k_stream + i_kv*nbk2, k_col) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    };
+
+    load_tile(start_kv);
+    for (int off = 0; off < K_VECS_PER_BLOCK && start_kv + off < n_kv; off += K_TILE) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            k_shared[k_row + j*(K_TILE/2)][k_col] = next[j];
+        }
+        __syncthreads();
+
+        // Start the next global loads before consuming the current LDS tile.
+        if (off + K_TILE < K_VECS_PER_BLOCK && start_kv + off + K_TILE < n_kv) {
+            load_tile(start_kv + off + K_TILE);
+        }
+
+#pragma unroll 2
+        for (int k = 0; k < K_TILE; ++k) {
+            const float * k_values = (const float *) k_shared[k];
+            float dot[N_HEAD] = {0.0f};
+#pragma unroll
+            for (int j = 0; j < Q_PER_LANE; ++j) {
+                const float v = k_values[j*LANES + lane];
+#pragma unroll
+                for (int h = 0; h < N_HEAD; ++h) {
+                    dot[h] = fmaf(q[h][j], v, dot[h]);
+                }
+            }
+
+#pragma unroll
+            for (int h = 0; h < N_HEAD; ++h) {
+                dot[h] = warp_reduce_sum<LANES, true>(dot[h]);
+            }
+            if (lane == 0) {
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < N_HEAD; ++h) {
+                    score += fmaxf(dot[h], 0.0f)*w[h];
+                }
+                scores[row][k] = score;
+            }
+        }
+        __syncthreads();
+
+        // Transpose the lane ownership so consecutive lanes store consecutive scores.
+        const int k = tid % K_TILE;
+        const int64_t i_kv = start_kv + off + k;
+        if (i_kv < n_kv) {
+#pragma unroll
+            for (int r = tid / K_TILE; r < TOKENS_PER_BLOCK; r += THREADS_PER_BLOCK/K_TILE) {
+                const int64_t batch = int64_t(blockIdx.y)*TOKENS_PER_BLOCK + r;
+                if (batch < n_batch) {
+                    const half * mask = (const half *) ((const char *) M + batch*nbm1 + (i_stream%nem3)*nbm3);
+                    float * out = (float *) ((char *) dst + batch*nb1 + i_stream*nb3);
+                    out[i_kv] = scores[r][k] + __half2float(mask[i_kv]);
+                }
+            }
+        }
+        // All score reads must complete before the next tile can overwrite them.
+        __syncthreads();
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
+
 #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
     if (K->type == (type_K)) {                                                              \
         lightning_indexer_kernel<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K> \
@@ -549,6 +685,35 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const int device = ggml_cuda_get_device();
     const int cc     = ggml_cuda_info().devices[device].cc;
+
+#if defined(GGML_USE_HIP)
+    if (GGML_CUDA_CC_IS_GCN(cc) && n_embd == 128 && n_head == 4 && n_batch >= 16 && n_kv >= 128 &&
+            (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_Q8_0)) {
+        const int tokens_per_block = n_batch >= 32 ? 32 : 16;
+        const dim3 grid((n_kv + 127)/128, (n_batch + tokens_per_block - 1)/tokens_per_block, n_stream);
+#define LIGHTNING_INDEXER_GCN_LAUNCH(tokens, type_K) \
+        lightning_indexer_kernel_tile_gcn<tokens, type_K><<<grid, 256, 0, ctx.stream()>>>( \
+            q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, \
+            nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3)
+#define LIGHTNING_INDEXER_GCN_CASE(type_K) \
+        case type_K: \
+            if (tokens_per_block == 32) { \
+                LIGHTNING_INDEXER_GCN_LAUNCH(32, type_K); \
+            } else { \
+                LIGHTNING_INDEXER_GCN_LAUNCH(16, type_K); \
+            } \
+            break;
+        switch (k->type) {
+            LIGHTNING_INDEXER_GCN_CASE(GGML_TYPE_F16)
+            LIGHTNING_INDEXER_GCN_CASE(GGML_TYPE_F32)
+            LIGHTNING_INDEXER_GCN_CASE(GGML_TYPE_Q8_0)
+            default: GGML_ABORT("fatal error");
+        }
+#undef LIGHTNING_INDEXER_GCN_CASE
+#undef LIGHTNING_INDEXER_GCN_LAUNCH
+        return;
+    }
+#endif // defined(GGML_USE_HIP)
 
     if (n_embd == 128 && n_head == 64) {
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
