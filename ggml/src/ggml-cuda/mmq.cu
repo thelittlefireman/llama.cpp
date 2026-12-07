@@ -5,6 +5,22 @@
 
 #include <cstdint>
 
+#if defined(GGML_USE_HIP)
+static __global__ void repack_q8_0_mmq(const block_q8_0 * __restrict__ src, block_q8_0_mmq_repack * __restrict__ dst, const size_t nwords) {
+    constexpr int blocks_per_group = MMQ_ITER_K / QK8_0;
+    for (size_t iq = (size_t) blockIdx.x*blockDim.x + threadIdx.x; iq < nwords; iq += (size_t) gridDim.x*blockDim.x) {
+        const size_t ib = iq / QI8_0;
+        const int kqs = iq % QI8_0;
+        const size_t ig = ib / blocks_per_group;
+        const int kb = ib % blocks_per_group;
+        dst[ig].qs[kb*QI8_0 + kqs] = get_int_b2(src[ib].qs, kqs);
+        if (kqs == 0) {
+            dst[ig].d[kb] = src[ib].d;
+        }
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
         case GGML_TYPE_Q1_0:
@@ -240,6 +256,25 @@ void ggml_cuda_mul_mat_q(
     const int64_t s03 = src0->nb[3] / ts_src0;
     const int64_t s3  =  dst->nb[3] / ts_dst;
 
+    ggml_cuda_pool_alloc<block_q8_0_mmq_repack> src0_repack;
+#if defined(GGML_USE_HIP)
+    static const bool repack_q8_0 = [] {
+        const char * env = std::getenv("GGML_CUDA_REPACK_Q8_0");
+        return env && env[0] == '1' && env[1] == '\0';
+    }();
+    // Experimental: repack into a temporary buffer on the same stream before each MMQ.
+    if (repack_q8_0 && GGML_CUDA_CC_IS_GCN(cc) && src0->type == GGML_TYPE_Q8_0 && !fusion && ggml_is_contiguous(src0) &&
+            ne00 > 0 && ne00 % MMQ_ITER_K == 0 && ggml_nbytes(src0) > 0) {
+        const size_t ngroups = ggml_nbytes(src0) / sizeof(block_q8_0_mmq_repack);
+        const size_t nwords  = ngroups * (MMQ_ITER_K / 4);
+        src0_repack.alloc(ctx.pool(), ngroups);
+        constexpr int nthreads = 256;
+        const int grid = std::min<size_t>((nwords + nthreads - 1) / nthreads, 65535);
+        repack_q8_0_mmq<<<grid, nthreads, 0, stream>>>((const block_q8_0 *) src0_d, src0_repack.get(), nwords);
+        CUDA_CHECK(cudaGetLastError());
+    }
+#endif // defined(GGML_USE_HIP)
+
     const bool fallback = ggml_cuda_mmq_needs_fallback(ne01);
 
     // With fusion dst can be the GLU output, not a MUL_MAT; the src1 precision requested by the fused MUL_MATs is in the fusion args.
@@ -311,7 +346,7 @@ void ggml_cuda_mul_mat_q(
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
-            ntj, J_best, fusion_device};
+            ntj, J_best, fusion_device, src0_repack.get()};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;
     }
@@ -392,7 +427,7 @@ void ggml_cuda_mul_mat_q(
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        ntj, J_best, fusion_device};
+        ntj, J_best, fusion_device, src0_repack.get()};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }

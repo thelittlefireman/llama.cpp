@@ -564,6 +564,52 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
     }
 }
 
+#if defined(GCN)
+template <int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q8_0_repack(
+        const block_q8_0_mmq_repack * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(GGML_TYPE_Q8_0, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I         = ggml_cuda_mmq_get_I(GGML_TYPE_Q8_0, J, fallback, GGML_PREC_Q8);
+    constexpr int blocks_per_iter = MMQ_ITER_K / QK8_0;
+
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q8_0, I);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+
+    const block_q8_0_mmq_repack * x0 = x + kbx0 / blocks_per_iter;
+    const int stride_repack = stride / blocks_per_iter;
+    constexpr int threads_per_row = MMQ_TILE_NE_K;
+    constexpr int nrows = warp_size / threads_per_row;
+    const int txi = threadIdx.x % threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_q8_0_mmq_repack * bxi = x0 + (int64_t) i*stride_repack;
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + 0             + txi] = bxi->qs[txi];
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + MMQ_TILE_NE_K + txi] = bxi->qs[MMQ_TILE_NE_K + txi];
+    }
+
+    constexpr int rows_per_warp = warp_size / blocks_per_iter;
+    const int kbxd = threadIdx.x % blocks_per_iter;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps*rows_per_warp) {
+        int i = i0 + threadIdx.y*rows_per_warp + threadIdx.x/blocks_per_iter;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_q8_0_mmq_repack * bxi = x0 + (int64_t) i*stride_repack;
+        x_df[i*blocks_per_iter + i/(QI8_0/2) + kbxd] = bxi->d[kbxd];
+    }
+}
+#endif // defined(GCN)
+
 // ---------------------------------------------------------------------------------------------
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q2_K(
