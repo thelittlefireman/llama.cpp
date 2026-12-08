@@ -183,8 +183,15 @@ gated_delta_net_cuda(const float * q,
 
         if constexpr (prologue) {
             // each step rounds as the op it stands for
+#if defined(GCN) || defined(CDNA)
+            // Normalize K and Q in separate halves of the wave, preserving the 32-lane reduction order.
+            const float scale_qk = gdn_rms_norm_scale(lane < 32 ? k_t : q_t, lane, rep.eps);
+            const float scale_k = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(scale_qk), 0));
+            const float scale_q = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(scale_qk), 32));
+#else
             const float scale_k = gdn_rms_norm_scale(k_t, lane, rep.eps);
             const float scale_q = gdn_rms_norm_scale(q_t, lane, rep.eps);
+#endif // defined(GCN) || defined(CDNA)
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 k_reg[r]  = scale_k * k_reg[r];
