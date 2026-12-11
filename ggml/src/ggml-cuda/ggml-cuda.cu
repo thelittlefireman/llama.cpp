@@ -2270,6 +2270,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
+#if defined(GGML_USE_HIP) && !defined(GGML_CUDA_FORCE_CUBLAS)
+    if (cc == GGML_CUDA_CC_VEGA20 && ggml_cuda_try_mmvq_prepared(ctx, src0, src1, dst)) {
+        return false;
+    }
+#endif
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
