@@ -1909,8 +1909,9 @@ bool ggml_cuda_try_mmvq_prepared(ggml_backend_cuda_context & ctx, const ggml_ten
     const int64_t m = src0->ne[1];
     const int64_t n = src1->ne[1];
     const int64_t k = src0->ne[0];
+    const int64_t min_cols = src0->type == GGML_TYPE_IQ4_NL ? 7 : 6;
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
-            m < 1 || n < 9 || k < 512 || k > 8192 || n > mmvq_prepared_max_cols(src0->type, k)) {
+            m < 1 || n < min_cols || k < 512 || k > 8192 || n > mmvq_prepared_max_cols(src0->type, k)) {
         return false;
     }
     // At 512 rows, MMQ can win at the upper end of the Q4_K K and N ranges.
