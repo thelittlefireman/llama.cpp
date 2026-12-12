@@ -780,10 +780,7 @@ static __device__ __forceinline__ float vec_dot_prepared_q6_K_q8_1(
 #pragma unroll
         for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
             const int u = get_int_b4(y[bq8_offset + 2*i].qs, iqs8 + j);
-            const int vil = (vl[j] >> (4*i)) & 0x0F0F0F0F;
-            const int vih = ((vh[j] >> (4*i)) << 4) & 0x30303030;
-            sumi = ggml_cuda_dp4a(vil | vih, u, sumi);
-            sumi = ggml_cuda_dp4a(0xE0E0E0E0, u, sumi);
+            sumi = vec_dot_q6_K_q8_1_accumulate(vl[j], vh[j], u, 4*i, sumi);
         }
         sumf += d8 * (sumi * sc);
     }

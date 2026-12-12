@@ -30,10 +30,7 @@ static __device__ __forceinline__ float dot_q3_K(
 #pragma unroll
         for (int j = 0; j < VDR_Q3_K_Q8_1_MMVQ; ++j) {
             const int u = get_int_b4(y[bq8_offset + i].qs, iqs8 + j);
-            const int vil = (vl[j] >> (2*i)) & 0x03030303;
-            const int vih = ((vh[j] >> i) << 2) & 0x04040404;
-            sumi = ggml_cuda_dp4a(vil | vih, u, sumi);
-            sumi = ggml_cuda_dp4a(0xFCFCFCFC, u, sumi);
+            sumi = vec_dot_q3_K_q8_1_accumulate(vl[j], vh[j], u, i, sumi);
         }
         sumf += d8 * (sumi * sc);
     }
@@ -72,8 +69,7 @@ static __device__ __forceinline__ float dot_table(
     int sumi = 0;
 #pragma unroll
     for (int l = 0; l < n; ++l) {
-        sumi = ggml_cuda_dp4a(v0[l], q8[l + 0], sumi);
-        sumi = ggml_cuda_dp4a(v1[l], q8[l + 4], sumi);
+        sumi = vec_dot_table_16_q8_1_accumulate(v0[l], v1[l], q8[l + 0], q8[l + 4], sumi);
     }
     return d * __low2float(y->ds) * (sumi * ls);
 }
@@ -98,8 +94,7 @@ static __device__ __forceinline__ float dot_q4_0(
     for (int i = 0; i < VDR_Q4_0_Q8_1_MMVQ; ++i) {
         const int u0 = get_int_b4(y->qs, iqs + i);
         const int u1 = get_int_b4(y->qs, iqs + i + QI4_0);
-        sumi = ggml_cuda_dp4a((v[i] >> 0) & 0x0F0F0F0F, u0, sumi);
-        sumi = ggml_cuda_dp4a((v[i] >> 4) & 0x0F0F0F0F, u1, sumi);
+        sumi = vec_dot_q4_0_q8_1_accumulate(v[i], u0, u1, sumi);
     }
     const float2 ds8f = __half22float2(y->ds);
     return d * (sumi * ds8f.x - (8*VDR_Q4_0_Q8_1_MMVQ/QI4_0) * ds8f.y);
@@ -112,8 +107,7 @@ static __device__ __forceinline__ float dot_q4_1(
     for (int i = 0; i < VDR_Q4_1_Q8_1_MMVQ; ++i) {
         const int u0 = get_int_b4(y->qs, iqs + i);
         const int u1 = get_int_b4(y->qs, iqs + i + QI4_1);
-        sumi = ggml_cuda_dp4a((v[i] >> 0) & 0x0F0F0F0F, u0, sumi);
-        sumi = ggml_cuda_dp4a((v[i] >> 4) & 0x0F0F0F0F, u1, sumi);
+        sumi = vec_dot_q4_1_q8_1_accumulate(v[i], u0, u1, sumi);
     }
     const float2 ds8f = __half22float2(y->ds);
     return sumi * (dm.x * ds8f.x) + (dm.y * ds8f.y) / (QI8_1 / (VDR_Q4_1_Q8_1_MMVQ * QR4_1));
@@ -127,18 +121,7 @@ static __device__ __forceinline__ float dot_q5_0(
     for (int i = 0; i < VDR_Q5_0_Q8_1_MMVQ; ++i) {
         const int u0 = get_int_b4(y->qs, iqs + i);
         const int u1 = get_int_b4(y->qs, iqs + i + QI5_0);
-        int vi0 = (vl[i] >> 0) & 0x0F0F0F0F;
-        vi0 |= (vh[i] <<  4) & 0x00000010;
-        vi0 |= (vh[i] << 11) & 0x00001000;
-        vi0 |= (vh[i] << 18) & 0x00100000;
-        vi0 |= (vh[i] << 25) & 0x10000000;
-        sumi = ggml_cuda_dp4a(vi0, u0, sumi);
-        int vi1 = (vl[i] >> 4) & 0x0F0F0F0F;
-        vi1 |= (vh[i] >> 12) & 0x00000010;
-        vi1 |= (vh[i] >>  5) & 0x00001000;
-        vi1 |= (vh[i] <<  2) & 0x00100000;
-        vi1 |= (vh[i] <<  9) & 0x10000000;
-        sumi = ggml_cuda_dp4a(vi1, u1, sumi);
+        sumi = vec_dot_q5_q8_1_accumulate(vl[i], vh[i], u0, u1, sumi);
     }
     const float2 ds8f = __half22float2(y->ds);
     return d * (sumi * ds8f.x - (16*VDR_Q5_0_Q8_1_MMVQ/QI5_0) * ds8f.y);
@@ -152,18 +135,7 @@ static __device__ __forceinline__ float dot_q5_1(
     for (int i = 0; i < VDR_Q5_1_Q8_1_MMVQ; ++i) {
         const int u0 = get_int_b4(y->qs, iqs + i);
         const int u1 = get_int_b4(y->qs, iqs + i + QI5_1);
-        int vi0 = (vl[i] >> 0) & 0x0F0F0F0F;
-        vi0 |= (vh[i] <<  4) & 0x00000010;
-        vi0 |= (vh[i] << 11) & 0x00001000;
-        vi0 |= (vh[i] << 18) & 0x00100000;
-        vi0 |= (vh[i] << 25) & 0x10000000;
-        sumi = ggml_cuda_dp4a(vi0, u0, sumi);
-        int vi1 = (vl[i] >> 4) & 0x0F0F0F0F;
-        vi1 |= (vh[i] >> 12) & 0x00000010;
-        vi1 |= (vh[i] >>  5) & 0x00001000;
-        vi1 |= (vh[i] <<  2) & 0x00100000;
-        vi1 |= (vh[i] <<  9) & 0x10000000;
-        sumi = ggml_cuda_dp4a(vi1, u1, sumi);
+        sumi = vec_dot_q5_q8_1_accumulate(vl[i], vh[i], u0, u1, sumi);
     }
     const float2 ds8f = __half22float2(y->ds);
     return sumi * (dm.x * ds8f.x) + (dm.y * ds8f.y) / (QI8_1 / (VDR_Q5_1_Q8_1_MMVQ * QR5_1));
@@ -183,9 +155,7 @@ static __device__ __forceinline__ float dot_q2_K(
 #pragma unroll
         for (int j = 0; j < VDR_Q2_K_Q8_1_MMVQ; ++j) {
             const int u = get_int_b4(y[bq8_offset + i].qs, iqs8 + j);
-            const int vi = (v[j] >> (2*i)) & 0x03030303;
-            sumi_d = ggml_cuda_dp4a(vi, u, sumi_d);
-            sumi_m = ggml_cuda_dp4a(0x01010101, u, sumi_m);
+            vec_dot_q2_K_q8_1_accumulate(v[j], u, 2*i, sumi_d, sumi_m);
         }
         sumf_d += d8 * (sumi_d * (sc & 0xF));
         sumf_m += d8 * (sumi_m * ((sc >> 4) & 0xF));
@@ -202,10 +172,10 @@ static __device__ __forceinline__ float dot_nvfp4(
         const int is = (iqs + 2*i) >> 1;
         const block_q8_1 * yb = y + (is >> 1);
         const int i8 = (is & 1) << 2;
-        int sumi = ggml_cuda_dp4a(v0[i].x, get_int_b4(yb->qs, i8 + 0), 0);
-        sumi = ggml_cuda_dp4a(v0[i].y, get_int_b4(yb->qs, i8 + 2), sumi);
-        sumi = ggml_cuda_dp4a(v1[i].x, get_int_b4(yb->qs, i8 + 1), sumi);
-        sumi = ggml_cuda_dp4a(v1[i].y, get_int_b4(yb->qs, i8 + 3), sumi);
+        int sumi = vec_dot_table_16_q8_1_accumulate(
+            v0[i].x, v0[i].y, get_int_b4(yb->qs, i8 + 0), get_int_b4(yb->qs, i8 + 2), 0);
+        sumi = vec_dot_table_16_q8_1_accumulate(
+            v1[i].x, v1[i].y, get_int_b4(yb->qs, i8 + 1), get_int_b4(yb->qs, i8 + 3), sumi);
         const float d = ggml_cuda_ue4m3_to_fp32(sc[i]) * __low2float(yb->ds);
         sum += d * float(sumi);
     }
@@ -337,13 +307,9 @@ static __device__ __forceinline__ void step(
         int grid_h[4];
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int2 grid_pos = make_int2(
-                iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
-                iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
-            const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
-            const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
-            grid_l[l0/2] = __vsub4(grid_pos.x ^ signs0, signs0);
-            grid_h[l0/2] = __vsub4(grid_pos.y ^ signs1, signs1);
+            const int2 grid = vec_dot_iq3_s_signed_grid(qs, qh, signs_packed_8[l0/2], l0);
+            grid_l[l0/2] = grid.x;
+            grid_h[l0/2] = grid.y;
         }
         const int ls = 1 + 2*((bx->scales[iqs/4] >> ((iqs << 1) & 0x04)) & 0x0F);
         const float d = __half2float(bx->d);
