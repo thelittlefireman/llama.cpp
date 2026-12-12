@@ -2271,7 +2271,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 #if defined(GGML_USE_HIP) && !defined(GGML_CUDA_FORCE_CUBLAS)
-    if (cc == GGML_CUDA_CC_VEGA20 && ggml_cuda_try_mmvq_prepared(ctx, src0, src1, dst)) {
+    if (cc == GGML_CUDA_CC_VEGA20 && ggml_cuda_should_use_mmvq_prepared(ctx, src0, src1, dst)) {
         return false;
     }
 #endif

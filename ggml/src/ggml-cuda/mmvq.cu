@@ -1875,6 +1875,10 @@ void ggml_cuda_mul_mat_vec_q(
 }
 
 #if defined(GGML_USE_HIP) && !defined(GGML_CUDA_FORCE_CUBLAS)
+static int mmvq_prepared_min_cols(ggml_type type) {
+    return type == GGML_TYPE_IQ4_NL ? 7 : 6;
+}
+
 static int mmvq_prepared_max_cols(ggml_type type, int64_t k) {
     switch (type) {
         case GGML_TYPE_Q4_K:
@@ -1902,11 +1906,11 @@ static int mmvq_prepared_max_cols(ggml_type type, int64_t k) {
     }
 }
 
-bool ggml_cuda_try_mmvq_prepared(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+bool ggml_cuda_should_use_mmvq_prepared(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const int64_t m = src0->ne[1];
     const int64_t n = src1->ne[1];
     const int64_t k = src0->ne[0];
-    const int64_t min_cols = src0->type == GGML_TYPE_IQ4_NL ? 7 : 6;
+    const int64_t min_cols = mmvq_prepared_min_cols(src0->type);
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
             m < 1 || n < min_cols || k < 512 || k > 8192 || n > mmvq_prepared_max_cols(src0->type, k)) {
         return false;
