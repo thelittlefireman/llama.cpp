@@ -2,6 +2,7 @@
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "mmvq-prepared-hip.cuh"
 
 #include <cstdint>
 #include <type_traits>
@@ -802,7 +803,7 @@ static __global__ void mul_mat_vec_q(
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
         const uint32_t ids_stride, const uint32_t ncols_total) {
-    static_assert(!tiled || ((type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) && ncols_dst == 4 && !has_fusion && !small_k && !halve_iters));
+    static_assert(!tiled || (ncols_dst == 4 && !has_fusion && !small_k && !halve_iters));
     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
     const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
@@ -992,6 +993,11 @@ static __global__ void mul_mat_vec_q(
                     tmp[j][0] += vec_dot_prepared_q6_K_q8_1(vl, vh, scales, d, y + j*stride_col_y + kby, bq8_offset, kqs % QI8_1);
                 }
             }
+            continue;
+        }
+        if constexpr (tiled && type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q6_K) {
+            const int valid_cols = ncols_total - col0;
+            mmvq_prepared::step<type>(vx, y, kbx_offset + kbx, kbx, stride_col_y, valid_cols, kqs, tmp);
             continue;
         }
 #endif
@@ -1834,11 +1840,23 @@ static void ggml_cuda_mul_mat_vec_q_impl(
                 src0->data, src1_q8_1.get(), ids_d, fusion_local, dst_d, (uint32_t) ne00, one,
                 (uint32_t) s01, (uint32_t) s11, (uint32_t) s1, one, 0u, 0u, 0u, one, 0u, 0u, 0u, 0u, (uint32_t) ne11);
         };
-        if (src0->type == GGML_TYPE_Q4_K) {
-            launch(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});
-        } else {
-            GGML_ASSERT(src0->type == GGML_TYPE_Q6_K);
-            launch(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{});
+        switch (src0->type) {
+            case GGML_TYPE_Q2_K:   launch(std::integral_constant<ggml_type, GGML_TYPE_Q2_K>{});   break;
+            case GGML_TYPE_Q3_K:   launch(std::integral_constant<ggml_type, GGML_TYPE_Q3_K>{});   break;
+            case GGML_TYPE_Q4_K:   launch(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});   break;
+            case GGML_TYPE_Q5_K:   launch(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{});   break;
+            case GGML_TYPE_Q6_K:   launch(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{});   break;
+            case GGML_TYPE_Q4_0:   launch(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{});   break;
+            case GGML_TYPE_Q4_1:   launch(std::integral_constant<ggml_type, GGML_TYPE_Q4_1>{});   break;
+            case GGML_TYPE_Q5_0:   launch(std::integral_constant<ggml_type, GGML_TYPE_Q5_0>{});   break;
+            case GGML_TYPE_Q5_1:   launch(std::integral_constant<ggml_type, GGML_TYPE_Q5_1>{});   break;
+            case GGML_TYPE_Q8_0:   launch(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{});   break;
+            case GGML_TYPE_IQ3_S:  launch(std::integral_constant<ggml_type, GGML_TYPE_IQ3_S>{});  break;
+            case GGML_TYPE_IQ4_NL: launch(std::integral_constant<ggml_type, GGML_TYPE_IQ4_NL>{}); break;
+            case GGML_TYPE_IQ4_XS: launch(std::integral_constant<ggml_type, GGML_TYPE_IQ4_XS>{}); break;
+            case GGML_TYPE_MXFP4:  launch(std::integral_constant<ggml_type, GGML_TYPE_MXFP4>{});  break;
+            case GGML_TYPE_NVFP4:  launch(std::integral_constant<ggml_type, GGML_TYPE_NVFP4>{});  break;
+            default: GGML_ABORT("unsupported type for prepared MMVQ");
         }
         return;
     }
@@ -1860,19 +1878,50 @@ void ggml_cuda_mul_mat_vec_q(
 }
 
 #if defined(GGML_USE_HIP) && !defined(GGML_CUDA_FORCE_CUBLAS)
-bool ggml_cuda_try_mmvq_prepared(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    if (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q6_K) {
-        return false;
+static int mmvq_prepared_max_cols(ggml_type type, int64_t k) {
+    switch (type) {
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
+            return k <= 4096 ? 32 : 24;
+        case GGML_TYPE_Q8_0:
+            return k <= 3072 ? 32 : 24;
+        case GGML_TYPE_IQ4_XS:
+            return k <= 2048 ? 32 : 24;
+        case GGML_TYPE_Q6_K:
+            return 28;
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_NL:
+            return 24;
+        default:
+            return 0;
     }
+}
+
+bool ggml_cuda_try_mmvq_prepared(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const int64_t m = src0->ne[1];
     const int64_t n = src1->ne[1];
     const int64_t k = src0->ne[0];
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
-            m < 1 || n < 9 || n > 24 || k < 2048 || k > 4096 || k % QK_K != 0) {
+            m < 1 || n < 9 || k < 512 || k > 8192 || n > mmvq_prepared_max_cols(src0->type, k)) {
         return false;
     }
-    // Keep MMQ for wider output matrices and for large, aligned Q4_K tiles.
-    if (m > 128 && (src0->type == GGML_TYPE_Q6_K || m > 512 || (n == 24 && m % 128 == 0))) {
+    // At 512 rows, MMQ can win at the upper end of the Q4_K K and N ranges.
+    const int64_t medium_q4_k_max_n = m == 512 && k > 2048 ? 19 : 23;
+    if (m > 128 && !(src0->type == GGML_TYPE_Q4_K &&
+            ((m <= 256 && n <= 12 && k <= 4096) || (m <= 512 && n <= medium_q4_k_max_n && k <= 2304)))) {
+        return false;
+    }
+    const ggml_prec prec = ggml_prec_get_src(dst, 1);
+    if (k % ggml_blck_size(src0->type) != 0 || ggml_get_src_scale(dst, 0) ||
+            (prec != GGML_PREC_UNDEFINED && prec != GGML_PREC_Q8)) {
         return false;
     }
     // Exclude the temporary slices made by the MUL_MAT_ID fallback.
