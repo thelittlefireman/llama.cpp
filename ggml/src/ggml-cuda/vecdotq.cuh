@@ -505,6 +505,20 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmq(
 #define VDR_Q4_K_Q8_1_MMVQ 2
 #define VDR_Q4_K_Q8_1_MMQ  8
 
+template <bool is_prepared>
+static __device__ __forceinline__ void vec_dot_q4_K_q8_1_accumulate(
+        int v0, int v1, const int shift, const int u0, const int u1, const float d8,
+        const uint8_t sc, const uint8_t m, float & sumf_d, float & sumf_m) {
+    if constexpr (!is_prepared) {
+        v0 = (v0 >> shift) & 0x0F0F0F0F;
+        v1 = (v1 >> shift) & 0x0F0F0F0F;
+    }
+    const int dot1 = ggml_cuda_dp4a(v1, u1, ggml_cuda_dp4a(v0, u0, 0));
+    const int dot2 = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, 0));
+    sumf_d += d8 * (dot1 * sc);
+    sumf_m += d8 * (dot2 * m);
+}
+
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
     const int * __restrict__ v, const int * __restrict__ u, const uint8_t * __restrict__ sc,
@@ -515,14 +529,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
 
 #pragma unroll
     for (int i = 0; i < QR4_K; ++i) {
-        const int v0i = (v[0] >> (4*i)) & 0x0F0F0F0F;
-        const int v1i = (v[1] >> (4*i)) & 0x0F0F0F0F;
-
-        const int dot1 = ggml_cuda_dp4a(v1i, u[2*i+1], ggml_cuda_dp4a(v0i, u[2*i+0], 0)); // SIMD dot product
-        const int dot2 = ggml_cuda_dp4a(0x01010101, u[2*i+1], ggml_cuda_dp4a(0x01010101, u[2*i+0], 0)); // sum of u
-
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);  // multiply constant part of q4_K with sum of q8_1 values
+        vec_dot_q4_K_q8_1_accumulate<false>(v[0], v[1], 4*i, u[2*i+0], u[2*i+1], d8[i], sc[i], m[i], sumf_d, sumf_m);
     }
 
     const float2 dm4f = __half22float2(dm4);

@@ -763,10 +763,7 @@ static __device__ __forceinline__ float mmvq_dot_prepared_q4_k(
         const int * q8 = (const int *) y[i].qs + iqs8;
         const int u0 = q8[0];
         const int u1 = q8[4];
-        const int dot1 = ggml_cuda_dp4a(w.hi[i], u1, ggml_cuda_dp4a(w.lo[i], u0, 0));
-        const int dot2 = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, 0));
-        sumf_d += d8 * (dot1 * sc[i]);
-        sumf_m += d8 * (dot2 * m[i]);
+        vec_dot_q4_K_q8_1_accumulate<true>(w.lo[i], w.hi[i], 0, u0, u1, d8, sc[i], m[i], sumf_d, sumf_m);
     }
     return w.dm.x*sumf_d - w.dm.y*sumf_m;
 }
