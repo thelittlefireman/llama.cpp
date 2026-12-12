@@ -97,7 +97,7 @@ static __device__ __forceinline__ float dot_q4_0(
     for (int i = 0; i < VDR_Q4_0_Q8_1_MMVQ; ++i) {
         const int u0 = get_int_b4(y->qs, iqs + i);
         const int u1 = get_int_b4(y->qs, iqs + i + QI4_0);
-        sumi = vec_dot_q4_0_q8_1_accumulate(v[i], u0, u1, sumi);
+        sumi = vec_dot_q4_q8_1_accumulate(v[i], u0, u1, sumi);
     }
     const float2 ds8f = __half22float2(y->ds);
     return d * (sumi * ds8f.x - (8*VDR_Q4_0_Q8_1_MMVQ/QI4_0) * ds8f.y);
@@ -110,7 +110,7 @@ static __device__ __forceinline__ float dot_q4_1(
     for (int i = 0; i < VDR_Q4_1_Q8_1_MMVQ; ++i) {
         const int u0 = get_int_b4(y->qs, iqs + i);
         const int u1 = get_int_b4(y->qs, iqs + i + QI4_1);
-        sumi = vec_dot_q4_1_q8_1_accumulate(v[i], u0, u1, sumi);
+        sumi = vec_dot_q4_q8_1_accumulate(v[i], u0, u1, sumi);
     }
     const float2 ds8f = __half22float2(y->ds);
     return sumi * (dm.x * ds8f.x) + (dm.y * ds8f.y) / (QI8_1 / (VDR_Q4_1_Q8_1_MMVQ * QR4_1));
@@ -263,12 +263,12 @@ static __device__ __forceinline__ void step(
         }
     } else if constexpr (type == GGML_TYPE_IQ4_NL) {
         const int iqs8 = iqs % QI8_1;
-        const block_iq4_nl * bx = (const block_iq4_nl *) x + weight_idx;
+        const block_iq4_nl * bx = vec_dot_iq4_nl_block(x, weight_idx);
         int v0[VDR_IQ4_NL_Q8_1_MMVQ];
         int v1[VDR_IQ4_NL_Q8_1_MMVQ];
 #pragma unroll
         for (int l = 0; l < VDR_IQ4_NL_Q8_1_MMVQ; ++l) {
-            const int2 v = get_int_from_table_16(get_int_b2(bx->qs, iqs8 + l), kvalues_iq4nl);
+            const int2 v = vec_dot_iq4_nl_load(bx, iqs8 + l);
             v0[l] = v.x;
             v1[l] = v.y;
         }
