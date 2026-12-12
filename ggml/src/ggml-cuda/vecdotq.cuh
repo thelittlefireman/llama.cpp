@@ -239,8 +239,17 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_1_q8_1_imp
 #define VDR_Q8_0_Q8_1_MMVQ 2
 #define VDR_Q8_0_Q8_1_MMQ 8
 
-template <typename T, int vdr> static __device__ __forceinline__ T vec_dot_q8_0_q8_1_impl(
-    const int * v, const int * u, const T & d8_0, const T & d8_1) {
+template <typename T>
+struct q8_1_unpacked_dot_rhs {
+    const int * words;
+    const T & d;
+
+    __device__ __forceinline__ int operator[](int i) const { return words[i]; }
+    __device__ __forceinline__ const T & scale() const { return d; }
+};
+
+template <typename T, int vdr, typename Rhs> static __device__ __forceinline__ T vec_dot_q8_0_q8_1_impl(
+    const int * v, const Rhs u, const T & d8_0) {
 
     int sumi = 0;
 
@@ -250,7 +259,12 @@ template <typename T, int vdr> static __device__ __forceinline__ T vec_dot_q8_0_
         sumi = ggml_cuda_dp4a(v[i], u[i], sumi);
     }
 
-    return d8_0*d8_1 * ((T) sumi);
+    return d8_0*u.scale() * ((T) sumi);
+}
+
+template <typename T, int vdr> static __device__ __forceinline__ T vec_dot_q8_0_q8_1_impl(
+    const int * v, const int * u, const T & d8_0, const T & d8_1) {
+    return vec_dot_q8_0_q8_1_impl<T, vdr>(v, q8_1_unpacked_dot_rhs<T>{u, d8_1}, d8_0);
 }
 
 template <int vdr> static __device__ __forceinline__ float vec_dot_q8_1_q8_1_impl(
@@ -576,6 +590,11 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
 #define VDR_Q5_K_Q8_1_MMVQ 2
 #define VDR_Q5_K_Q8_1_MMQ  8
 
+static __device__ __forceinline__ int vec_dot_q5_K_q8_1_dot(
+        const int v0, const int v1, const int u0, const int u1) {
+    return ggml_cuda_dp4a(v0, u0, ggml_cuda_dp4a(v1, u1, 0));
+}
+
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
     const int * __restrict__ vl, const int * __restrict__ vh, const int * __restrict__ u, const uint8_t * __restrict__ sc,
@@ -595,8 +614,8 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
         const int v0i = vl0i | vh0i;
         const int v1i = vl1i | vh1i;
 
-        const int dot1 = ggml_cuda_dp4a(v0i, u[2*i+0], ggml_cuda_dp4a(v1i, u[2*i+1], 0)); // SIMD dot product
-        const int dot2 = ggml_cuda_dp4a(0x01010101, u[2*i+0], ggml_cuda_dp4a(0x01010101, u[2*i+1], 0)); // sum of u
+        const int dot1 = vec_dot_q5_K_q8_1_dot(v0i, v1i, u[2*i+0], u[2*i+1]); // SIMD dot product
+        const int dot2 = vec_dot_q5_K_q8_1_dot(0x01010101, 0x01010101, u[2*i+0], u[2*i+1]); // sum of u
 
         sumf_d += d8[i] * (dot1 * sc[i]);
         sumf_m += d8[i] * (dot2 * m[i]);

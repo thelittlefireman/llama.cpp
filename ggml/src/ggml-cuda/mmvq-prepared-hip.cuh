@@ -6,14 +6,17 @@
 
 namespace mmvq_prepared {
 
+struct q8_1_packed_dot_rhs {
+    const block_q8_1 * block;
+    int iqs;
+
+    __device__ __forceinline__ int operator[](int i) const { return get_int_b4(block->qs, iqs + i); }
+    __device__ __forceinline__ float scale() const { return __low2float(block->ds); }
+};
+
 static __device__ __forceinline__ float dot_q8_0(
         const int (&v)[VDR_Q8_0_Q8_1_MMVQ], const float d, const block_q8_1 * y, const int iqs8) {
-    int sumi = 0;
-#pragma unroll
-    for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i) {
-        sumi = ggml_cuda_dp4a(v[i], get_int_b4(y->qs, iqs8 + i), sumi);
-    }
-    return d * __low2float(y->ds) * sumi;
+    return vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMVQ>(v, q8_1_packed_dot_rhs{y, iqs8}, d);
 }
 
 static __device__ __forceinline__ float dot_q3_K(
@@ -52,8 +55,8 @@ static __device__ __forceinline__ float dot_q5_K(
         const int vl1i = (vl[1] >> (4*i)) & 0x0F0F0F0F;
         const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
         const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
-        const int dot1 = ggml_cuda_dp4a(vl0i | vh0i, u0, ggml_cuda_dp4a(vl1i | vh1i, u1, 0));
-        const int dot2 = ggml_cuda_dp4a(0x01010101, u0, ggml_cuda_dp4a(0x01010101, u1, 0));
+        const int dot1 = vec_dot_q5_K_q8_1_dot(vl0i | vh0i, vl1i | vh1i, u0, u1);
+        const int dot2 = vec_dot_q5_K_q8_1_dot(0x01010101, 0x01010101, u0, u1);
         sumf_d += d8 * (dot1 * sc[i]);
         sumf_m += d8 * (dot2 * m[i]);
     }
