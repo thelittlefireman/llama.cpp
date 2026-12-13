@@ -2273,7 +2273,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 #if defined(GGML_USE_HIP) && !defined(GGML_CUDA_FORCE_CUBLAS)
     if (cc == GGML_CUDA_CC_VEGA20 && ggml_cuda_should_use_mmvq_prepared(src0, src1, dst)) {
         ggml_cuda_mul_mat_vec_q_prepared(ctx, src0, src1, dst);
-        return false;
+        return false; // The caller applies any external weight scale.
     }
 #endif
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
@@ -4260,32 +4260,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 const int cc_dev = ggml_cuda_info().devices[dev_ctx->device].cc;
                 const bool f32_src1_ok = GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev < GGML_CUDA_CC_AMPERE;
                 const enum ggml_prec prec_src1 = ggml_prec_get_src(op, 1);
-#if defined(GGML_USE_HIP) && !defined(GGML_CUDA_FORCE_CUBLAS)
-                if (cc_dev == GGML_CUDA_CC_VEGA20 && op->op == GGML_OP_MUL_MAT &&
-                        b->type == GGML_TYPE_F32 && prec_src1 == GGML_PREC_F16) {
-                    switch (a->type) {
-                        case GGML_TYPE_Q2_K:
-                        case GGML_TYPE_Q3_K:
-                        case GGML_TYPE_Q4_K:
-                        case GGML_TYPE_Q5_K:
-                        case GGML_TYPE_Q6_K:
-                        case GGML_TYPE_Q4_0:
-                        case GGML_TYPE_Q4_1:
-                        case GGML_TYPE_Q5_0:
-                        case GGML_TYPE_Q5_1:
-                        case GGML_TYPE_Q8_0:
-                        case GGML_TYPE_IQ3_S:
-                        case GGML_TYPE_IQ4_NL:
-                        case GGML_TYPE_IQ4_XS:
-                        case GGML_TYPE_MXFP4:
-                        case GGML_TYPE_NVFP4:
-                            // TODO: Add a path that honors the F16 minimum for src1. MMVQ uses Q8_1 and MMQ asserts.
-                            return false;
-                        default:
-                            break;
-                    }
-                }
-#endif
                 const bool fp8_id_mmvf = op->op == GGML_OP_MUL_MAT_ID &&
                     a->type == GGML_TYPE_F8_E4M3 && (b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_BF16) && op->type == GGML_TYPE_F32 &&
                     ggml_cuda_should_use_mmvf(a, b->type, cc_dev, ggml_cuda_info().devices[dev_ctx->device].warp_size, b->ne[2],

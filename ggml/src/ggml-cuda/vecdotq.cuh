@@ -572,10 +572,10 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmq(
 #define VDR_Q4_K_Q8_1_MMQ  8
 
 // contiguous v/x values
-template <bool is_prepared = false, typename DM>
+template <bool is_prepared = false, typename Dm>
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
     const int * v0, const int * v1, const int * __restrict__ u, const uint8_t * __restrict__ sc,
-    const uint8_t * __restrict__ m, const DM & dm4, const float * __restrict__ d8,
+    const uint8_t * __restrict__ m, const Dm & dm4, const float * __restrict__ d8,
     const block_q8_1 * y = nullptr, const int iqs8 = 0) {
 
     float sumf_d = 0.0f;
@@ -635,10 +635,10 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
 #define VDR_Q5_K_Q8_1_MMQ  8
 
 // contiguous v/x values
-template <bool is_prepared = false, typename DM>
+template <bool is_prepared = false, typename Dm>
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
     const int * __restrict__ vl, const int * __restrict__ vh, const int * __restrict__ u, const uint8_t * __restrict__ sc,
-    const uint8_t * __restrict__ m, const DM & dm5, const float * __restrict__ d8,
+    const uint8_t * __restrict__ m, const Dm & dm5, const float * __restrict__ d8,
     const block_q8_1 * y = nullptr, const int iqs8 = 0) {
 
     float sumf_d = 0.0f;
@@ -1205,7 +1205,7 @@ static __device__ __forceinline__ void vec_dot_q4_K_q8_1(
         const uint32_t stride_y, const int valid_cols, float (&sum)[ncols][1]) {
     const block_q4_K * bq4_K = (const block_q4_K *) vbq + kbx;
 
-    // iqs is in 0,2..30, bq8_offset = 0, 2, 4, 6
+    // iqs is in 0,2..30, each group of 8 maps to two q8_1 blocks.
     const int bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2));
     const int iqs8 = (iqs/2)%4;
     const int * q4 = (const int *) (bq4_K->qs + 16*bq8_offset + 4*iqs8);
@@ -1532,7 +1532,6 @@ static __device__ __forceinline__ int2 vec_dot_iq3_s_signed_grid(const uint8_t *
     return make_int2(__vsub4(grid_pos.x ^ signs0, signs0), __vsub4(grid_pos.y ^ signs1, signs1));
 }
 
-// TODO: don't use lookup table for signs
 template <int ncols>
 static __device__ __forceinline__ void vec_dot_iq3_s_q8_1(
         const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int kbx, const int iqs,

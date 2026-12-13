@@ -33,6 +33,7 @@ static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
 
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
 
+// ncols is the number of columns sharing the weight preparation, not the batch size.
 template <int ncols>
 using vec_dot_q_cuda_prepared_t = void (*)(const void *, const block_q8_1 *, int, int, uint32_t, int, float (&)[ncols][1]);
 
@@ -751,8 +752,9 @@ static __global__ void mul_mat_vec_q(
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     constexpr auto vec_dot_q_cuda = get_vec_dot_q_cuda<is_prepared ? ncols_dst : 1>(type);
+    static_assert(!is_prepared || vec_dot_q_cuda != nullptr, "unsupported type for prepared MMVQ");
 
-    const     int tid = warp_size*threadIdx.y + threadIdx.x;
+    const     int tid = is_prepared ? threadIdx.x : warp_size*threadIdx.y + threadIdx.x;
     const     int row0 = rows_per_cuda_block*blockIdx.x;
     const     int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
@@ -766,29 +768,30 @@ static __global__ void mul_mat_vec_q(
         stride_col_dst = fusion.shared_stride_col_dst;
     }
 
-    uint32_t channel_x;
-    uint32_t channel_y;
-    uint32_t sample_dst;
+    uint32_t channel_x = 0;
+    uint32_t channel_y = 0;
 
     ggml_cuda_pdl_sync();
-    sample_dst = blockIdx.z;
-    if (ncols_dst == 1 && ids) {
-        const int32_t id = shared_expert ? 0 : ids[channel_dst];
-        if (id < 0) {
-            // a negative id skips the expert, its rows of the result are zero
-            if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block && (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
-                dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x] = 0.0f;
+    const uint32_t sample_dst = is_prepared ? 0 : blockIdx.z;
+    if constexpr (!is_prepared) {
+        if (ncols_dst == 1 && ids) {
+            const int32_t id = shared_expert ? 0 : ids[channel_dst];
+            if (id < 0) {
+                // a negative id skips the expert, its rows of the result are zero
+                if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block && (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
+                    dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x] = 0.0f;
+                }
+                return;
             }
-            return;
+            channel_x = id;
+            channel_y = fastmodulo(channel_dst, nchannels_y);
+        } else {
+            channel_x = shared_expert ? 0 : fastdiv(channel_dst, channel_ratio);
+            channel_y = channel_dst;
         }
-        channel_x = id;
-        channel_y = fastmodulo(channel_dst, nchannels_y);
-    } else {
-        channel_x = shared_expert ? 0 : fastdiv(channel_dst, channel_ratio);
-        channel_y = channel_dst;
     }
 
-    const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
+    const uint32_t sample_x    = is_prepared ? 0 : fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y    = sample_dst;
 
     bool use_gate = false;
@@ -893,8 +896,8 @@ static __global__ void mul_mat_vec_q(
 
         // Reuse the prepared weights across the columns of a tile.
         if constexpr (is_prepared) {
-            const int valid_cols = ncols_total - col0;
-            vec_dot_q_cuda(vx, y + kby, kbx_offset + kbx, kqs, stride_col_y, valid_cols, tmp);
+            const int cols_remaining = ncols_total - col0;
+            vec_dot_q_cuda(vx, y + kby, kbx_offset + kbx, kqs, stride_col_y, cols_remaining, tmp);
         } else {
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
@@ -913,24 +916,24 @@ static __global__ void mul_mat_vec_q(
         }
     }
 
-    __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
+    [[maybe_unused]] __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
     [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
 
-    if (threadIdx.y > 0) {
+    if constexpr (!is_prepared) {
+        if (threadIdx.y > 0) {
 #pragma unroll
-        for (int j = 0; j < ncols_dst; ++j) {
+            for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
-            for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[j][i];
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[j][i];
+                        }
                     }
                 }
             }
         }
-    }
-    if constexpr (!is_prepared) {
         __syncthreads();
         if (threadIdx.y > 0) {
             return;
@@ -949,12 +952,14 @@ static __global__ void mul_mat_vec_q(
         }
 #pragma unroll
         for (int i = 0; i < rows_per_cuda_block; ++i) {
+            if constexpr (!is_prepared) {
 #pragma unroll
-            for (int l = 0; l < nwarps-1; ++l) {
-                tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        tmp_gate[j][i] += tmp_shared_gate[l][j][i][threadIdx.x];
+                for (int l = 0; l < nwarps-1; ++l) {
+                    tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmp_gate[j][i] += tmp_shared_gate[l][j][i][threadIdx.x];
+                        }
                     }
                 }
             }
@@ -1297,6 +1302,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
 #if defined(GGML_USE_HIP) && !defined(GGML_CUDA_FORCE_CUBLAS)
     if (use_prepared) {
+        GGML_ASSERT(!ids && nchannels_x == 1 && nchannels_y == 1 && nchannels_dst == 1 && nsamples_x == 1 && nsamples_dst == 1);
         // At the minimum supported K, a zero column limit means the type is unsupported.
         if constexpr (mmvq_prepared_max_cols(type, 512) > 0) {
             constexpr int tile_cols = MMVQ_PREPARED_TILE_COLS;
@@ -1805,7 +1811,7 @@ bool ggml_cuda_should_use_mmvq_prepared(const ggml_tensor * src0, const ggml_ten
         return false;
     }
     const ggml_prec prec = ggml_prec_get_src(dst, 1);
-    if (k % ggml_blck_size(src0->type) != 0 || ggml_get_src_scale(dst, 0) ||
+    if (k % ggml_blck_size(src0->type) != 0 || (ggml_get_src_scale(dst, 0) && src0->type != GGML_TYPE_NVFP4) ||
             (prec != GGML_PREC_UNDEFINED && prec != GGML_PREC_Q8)) {
         return false;
     }
