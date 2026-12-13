@@ -1876,7 +1876,7 @@ static int mmvq_prepared_max_cols(ggml_type type, int64_t k) {
     }
 }
 
-bool ggml_cuda_should_use_mmvq_prepared(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+bool ggml_cuda_should_use_mmvq_prepared(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     const int64_t m = src0->ne[1];
     const int64_t n = src1->ne[1];
     const int64_t k = src0->ne[0];
@@ -1903,8 +1903,11 @@ bool ggml_cuda_should_use_mmvq_prepared(ggml_backend_cuda_context & ctx, const g
             !ggml_cuda_is_aligned(src0, 4) || !ggml_cuda_is_aligned(src1, 4) || !ggml_cuda_is_aligned(dst, 4)) {
         return false;
     }
-    ggml_cuda_mul_mat_vec_q_impl(ctx, src0, src1, nullptr, dst, nullptr, true);
     return true;
+}
+
+void ggml_cuda_mul_mat_vec_q_prepared(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    ggml_cuda_mul_mat_vec_q_impl(ctx, src0, src1, nullptr, dst, nullptr, true);
 }
 #endif
 
