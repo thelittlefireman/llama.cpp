@@ -123,18 +123,18 @@ static __device__ __forceinline__ int vec_dot_q4_q8_1_accumulate(const int v, co
 }
 
 static __device__ __forceinline__ int vec_dot_q5_q8_1_accumulate(const int vl, const int vh, const int u0, const int u1, int sumi) {
-    int vi0 = (vl >>  0) & 0x0F0F0F0F;
-    vi0    |= (vh <<  4) & 0x00000010;
-    vi0    |= (vh << 11) & 0x00001000;
-    vi0    |= (vh << 18) & 0x00100000;
-    vi0    |= (vh << 25) & 0x10000000;
+    int vi0 = (vl >>  0) & 0x0F0F0F0F; // lower 4 qs bits, still need qh as 5th bits
+    vi0    |= (vh <<  4) & 0x00000010; // 0 ->  4
+    vi0    |= (vh << 11) & 0x00001000; // 1 -> 12
+    vi0    |= (vh << 18) & 0x00100000; // 2 -> 20
+    vi0    |= (vh << 25) & 0x10000000; // 3 -> 28
     sumi = ggml_cuda_dp4a(vi0, u0, sumi);
 
-    int vi1 = (vl >>  4) & 0x0F0F0F0F;
-    vi1    |= (vh >> 12) & 0x00000010;
-    vi1    |= (vh >>  5) & 0x00001000;
-    vi1    |= (vh <<  2) & 0x00100000;
-    vi1    |= (vh <<  9) & 0x10000000;
+    int vi1 = (vl >>  4) & 0x0F0F0F0F; // upper 4 qs bits, still need qh as 5th bits
+    vi1    |= (vh >> 12) & 0x00000010; // 16 ->  4
+    vi1    |= (vh >>  5) & 0x00001000; // 17 -> 12
+    vi1    |= (vh <<  2) & 0x00100000; // 18 -> 20
+    vi1    |= (vh <<  9) & 0x10000000; // 19 -> 28
     return ggml_cuda_dp4a(vi1, u1, sumi);
 }
 
@@ -151,6 +151,7 @@ static __device__ __forceinline__ float vec_dot_q4_0_q8_1_impl(
     }
 
     const float2 ds8f = __half22float2(is_prepared ? y->ds : *ds8);
+    // second part effectively subtracts 8 from each quant value
     return d4 * (sumi * ds8f.x - (8*vdr/QI4_0) * ds8f.y);
 }
 
@@ -174,6 +175,7 @@ static __device__ __forceinline__ float vec_dot_q4_1_q8_1_impl(
         sumi = vec_dot_q4_q8_1_accumulate(v[i], u0, u1, sumi);
     }
 
+    // scale second part of sum by QI8_1/(vdr * QR4_1) to compensate for multiple threads adding it
     if constexpr (is_prepared) {
         const float2 ds8f = __half22float2(y->ds);
         return sumi * (dm4.x * ds8f.x) + (dm4.y * ds8f.y) / (QI8_1 / (vdr * QR4_1));
@@ -213,6 +215,7 @@ static __device__ __forceinline__ float vec_dot_q5_0_q8_1_impl(
     }
 
     const float2 ds8f = __half22float2(is_prepared ? y->ds : *ds8);
+    // second part effectively subtracts 16 from each quant value
     return d5 * (sumi * ds8f.x - (16*vdr/QI5_0) * ds8f.y);
 }
 
@@ -231,6 +234,7 @@ static __device__ __forceinline__ float vec_dot_q5_1_q8_1_impl(
         sumi = vec_dot_q5_q8_1_accumulate(vl[i], vh[i], u0, u1, sumi);
     }
 
+    // scale second part of sum by QI5_1 / vdr to compensate for multiple threads adding it
     if constexpr (is_prepared) {
         const float2 ds8f = __half22float2(y->ds);
         return sumi * (dm5.x * ds8f.x) + (dm5.y * ds8f.y) / (QI8_1 / (vdr * QR5_1));
@@ -592,7 +596,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
         const int dot1 = ggml_cuda_dp4a(v1i, u1, ggml_cuda_dp4a(v0i, u0, 0));
         const int dot2 = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, 0));
         sumf_d += d8i * (dot1 * sc[i]);
-        sumf_m += d8i * (dot2 * m[i]);
+        sumf_m += d8i * (dot2 * m[i]); // multiply constant part of q4_K with sum of q8_1 values
     }
 
     if constexpr (is_prepared) {
@@ -1206,6 +1210,7 @@ static __device__ __forceinline__ void vec_dot_q4_K_q8_1(
     const block_q4_K * bq4_K = (const block_q4_K *) vbq + kbx;
 
     // iqs is in 0,2..30, each group of 8 maps to two q8_1 blocks.
+    // iqs/2 = 0..3, 4..7, 8..11, 12..15 -> q4 offsets 0..12, 32..44, 64..76, 96..108.
     const int bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2));
     const int iqs8 = (iqs/2)%4;
     const int * q4 = (const int *) (bq4_K->qs + 16*bq8_offset + 4*iqs8);
