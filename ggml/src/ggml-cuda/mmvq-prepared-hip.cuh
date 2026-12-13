@@ -152,8 +152,8 @@ static __device__ __forceinline__ void step(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (j < valid_cols) {
-                sum[j][0] += vec_dot_q4_q5_q8_1<GGML_TYPE_Q4_0, VDR_Q4_0_Q8_1_MMVQ, true>(
-                    v, nullptr, d, nullptr, nullptr, y + j*stride_y + kbx*(QK4_0/QK8_1), iqs);
+                sum[j][0] += vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ, true>(
+                    v, nullptr, d, nullptr, y + j*stride_y + kbx*(QK4_0/QK8_1), iqs);
             }
         }
     } else if constexpr (type == GGML_TYPE_Q4_1) {
@@ -167,8 +167,8 @@ static __device__ __forceinline__ void step(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (j < valid_cols) {
-                sum[j][0] += vec_dot_q4_q5_q8_1<GGML_TYPE_Q4_1, VDR_Q4_1_Q8_1_MMVQ, true>(
-                    v, nullptr, dm, nullptr, nullptr, y + j*stride_y + kbx*(QK4_1/QK8_1), iqs);
+                sum[j][0] += vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ, true>(
+                    v, nullptr, dm, nullptr, y + j*stride_y + kbx*(QK4_1/QK8_1), iqs);
             }
         }
     } else if constexpr (type == GGML_TYPE_Q5_0) {
@@ -184,8 +184,8 @@ static __device__ __forceinline__ void step(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (j < valid_cols) {
-                sum[j][0] += vec_dot_q4_q5_q8_1<GGML_TYPE_Q5_0, VDR_Q5_0_Q8_1_MMVQ, true>(
-                    vl, vh, d, nullptr, nullptr, y + j*stride_y + kbx*(QK5_0/QK8_1), iqs);
+                sum[j][0] += vec_dot_q5_0_q8_1_impl<VDR_Q5_0_Q8_1_MMVQ, true>(
+                    vl, vh, nullptr, d, nullptr, y + j*stride_y + kbx*(QK5_0/QK8_1), iqs);
             }
         }
     } else if constexpr (type == GGML_TYPE_Q5_1) {
@@ -201,8 +201,8 @@ static __device__ __forceinline__ void step(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (j < valid_cols) {
-                sum[j][0] += vec_dot_q4_q5_q8_1<GGML_TYPE_Q5_1, VDR_Q5_1_Q8_1_MMVQ, true>(
-                    vl, vh, dm, nullptr, nullptr, y + j*stride_y + kbx*(QK5_1/QK8_1), iqs);
+                sum[j][0] += vec_dot_q5_1_q8_1_impl<VDR_Q5_1_Q8_1_MMVQ, true>(
+                    vl, vh, nullptr, dm, nullptr, y + j*stride_y + kbx*(QK5_1/QK8_1), iqs);
             }
         }
     } else if constexpr (type == GGML_TYPE_Q2_K) {
