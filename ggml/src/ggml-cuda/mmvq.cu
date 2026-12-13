@@ -755,37 +755,9 @@ static __device__ __forceinline__ float mmvq_dot_prepared_q4_k(
         const mmvq_q4_k_weights & w, const block_q8_1 * y, const int iqs8) {
     const uint8_t * sc = (const uint8_t *) w.scale_min;
     const uint8_t * m = sc + 2;
-    float sumf_d = 0.0f;
-    float sumf_m = 0.0f;
-#pragma unroll
-    for (int i = 0; i < QR4_K; ++i) {
-        const float d8 = __low2float(y[i].ds);
-        const int * q8 = (const int *) y[i].qs + iqs8;
-        const int u0 = q8[0];
-        const int u1 = q8[4];
-        vec_dot_q4_K_q8_1_accumulate<true>(w.lo[i], w.hi[i], 0, u0, u1, d8, sc[i], m[i], sumf_d, sumf_m);
-    }
-    return w.dm.x*sumf_d - w.dm.y*sumf_m;
+    return vec_dot_q4_K_q8_1_impl_vmmq<true>(w.lo, w.hi, nullptr, sc, m, w.dm, nullptr, y, iqs8);
 }
 
-static __device__ __forceinline__ float vec_dot_prepared_q6_K_q8_1(
-        const int (&vl)[VDR_Q6_K_Q8_1_MMVQ], const int (&vh)[VDR_Q6_K_Q8_1_MMVQ],
-        const int8_t * scales, const float d, const block_q8_1 * y, const int bq8_offset, const int iqs8) {
-    float sumf = 0.0f;
-#pragma unroll
-    for (int i = 0; i < QR6_K; ++i) {
-        const int sc = scales[4*i];
-        int sumi = 0;
-        const float d8 = __low2float(y[bq8_offset + 2*i].ds);
-#pragma unroll
-        for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
-            const int u = get_int_b4(y[bq8_offset + 2*i].qs, iqs8 + j);
-            sumi = vec_dot_q6_K_q8_1_accumulate(vl[j], vh[j], u, 4*i, sumi);
-        }
-        sumf += d8 * (sumi * sc);
-    }
-    return d*sumf;
-}
 #endif
 
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool tiled = false>
@@ -984,7 +956,8 @@ static __global__ void mul_mat_vec_q(
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
                 if (col0 + j < ncols_total) {
-                    tmp[j][0] += vec_dot_prepared_q6_K_q8_1(vl, vh, scales, d, y + j*stride_col_y + kby, bq8_offset, kqs % QI8_1);
+                    tmp[j][0] += vec_dot_q6_K_q8_1_impl_mmvq<true>(vl, vh, nullptr, scales, d, nullptr,
+                        y + j*stride_col_y + kby, bq8_offset, kqs % QI8_1);
                 }
             }
             continue;

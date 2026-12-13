@@ -19,172 +19,6 @@ static __device__ __forceinline__ float dot_q8_0(
     return vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMVQ>(v, q8_1_packed_dot_rhs{y, iqs8}, d);
 }
 
-static __device__ __forceinline__ float dot_q3_K(
-        const int (&vl)[VDR_Q3_K_Q8_1_MMVQ], const int (&vh)[VDR_Q3_K_Q8_1_MMVQ], const int (&scales)[3],
-        const float d, const block_q8_1 * y, const int bq8_offset, const int iqs8) {
-    float sumf = 0.0f;
-#pragma unroll
-    for (int i = 0; i < QR3_K; ++i) {
-        const int sc_low  = (scales[i/2] >> (16*(i%2))) & 0x0F;
-        const int sc_high = (scales[2] >> (16*(i%2) + 2*(i/2))) & 0x03;
-        const int sc = (sc_low | (sc_high << 4)) - 32;
-        int sumi = 0;
-        const float d8 = __low2float(y[bq8_offset + i].ds);
-#pragma unroll
-        for (int j = 0; j < VDR_Q3_K_Q8_1_MMVQ; ++j) {
-            const int u = get_int_b4(y[bq8_offset + i].qs, iqs8 + j);
-            sumi = vec_dot_q3_K_q8_1_accumulate(vl[j], vh[j], u, i, sumi);
-        }
-        sumf += d8 * (sumi * sc);
-    }
-    return d*sumf;
-}
-
-static __device__ __forceinline__ float dot_q5_K(
-        const int (&vl)[2], const int (&vh)[2], const uint8_t * sc, const uint8_t * m, const float2 dm,
-        const block_q8_1 * y, const int bq8_offset, const int iqs8) {
-    float sumf_d = 0.0f;
-    float sumf_m = 0.0f;
-#pragma unroll
-    for (int i = 0; i < QR5_K; ++i) {
-        const float d8 = __low2float(y[bq8_offset + i].ds);
-        const int * q8 = (const int *) y[bq8_offset + i].qs + iqs8;
-        const int u0 = q8[0];
-        const int u1 = q8[4];
-        const int vl0i = (vl[0] >> (4*i)) & 0x0F0F0F0F;
-        const int vl1i = (vl[1] >> (4*i)) & 0x0F0F0F0F;
-        const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
-        const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
-        const int dot1 = vec_dot_q5_K_q8_1_dot(vl0i | vh0i, vl1i | vh1i, u0, u1);
-        const int dot2 = vec_dot_q5_K_q8_1_dot(0x01010101, 0x01010101, u0, u1);
-        sumf_d += d8 * (dot1 * sc[i]);
-        sumf_m += d8 * (dot2 * m[i]);
-    }
-    return dm.x*sumf_d - dm.y*sumf_m;
-}
-
-// shared by the 4-bit lookup formats, v0/v1 hold the table-decoded weight words
-template <int n>
-static __device__ __forceinline__ float dot_table(
-        const int (&v0)[n], const int (&v1)[n], const int ls, const float d,
-        const block_q8_1 * y, const int iqs8) {
-    const int * q8 = (const int *) y->qs + iqs8;
-    int sumi = 0;
-#pragma unroll
-    for (int l = 0; l < n; ++l) {
-        sumi = vec_dot_table_16_q8_1_accumulate(v0[l], v1[l], q8[l + 0], q8[l + 4], sumi);
-    }
-    return d * __low2float(y->ds) * (sumi * ls);
-}
-
-static __device__ __forceinline__ float dot_iq3_s(
-        const int (&grid_l)[4], const int (&grid_h)[4], const int ls, const float d, const block_q8_1 * y) {
-    int sumi = 0;
-#pragma unroll
-    for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int u0 = get_int_b4(y->qs, l0 + 0);
-        const int u1 = get_int_b4(y->qs, l0 + 1);
-        sumi = ggml_cuda_dp4a(grid_l[l0/2], u0, sumi);
-        sumi = ggml_cuda_dp4a(grid_h[l0/2], u1, sumi);
-    }
-    return d * __low2float(y->ds) * (sumi * ls);
-}
-
-static __device__ __forceinline__ float dot_q4_0(
-        const int (&v)[VDR_Q4_0_Q8_1_MMVQ], const float d, const block_q8_1 * y, const int iqs) {
-    int sumi = 0;
-#pragma unroll
-    for (int i = 0; i < VDR_Q4_0_Q8_1_MMVQ; ++i) {
-        const int u0 = get_int_b4(y->qs, iqs + i);
-        const int u1 = get_int_b4(y->qs, iqs + i + QI4_0);
-        sumi = vec_dot_q4_q8_1_accumulate(v[i], u0, u1, sumi);
-    }
-    const float2 ds8f = __half22float2(y->ds);
-    return d * (sumi * ds8f.x - (8*VDR_Q4_0_Q8_1_MMVQ/QI4_0) * ds8f.y);
-}
-
-static __device__ __forceinline__ float dot_q4_1(
-        const int (&v)[VDR_Q4_1_Q8_1_MMVQ], const float2 dm, const block_q8_1 * y, const int iqs) {
-    int sumi = 0;
-#pragma unroll
-    for (int i = 0; i < VDR_Q4_1_Q8_1_MMVQ; ++i) {
-        const int u0 = get_int_b4(y->qs, iqs + i);
-        const int u1 = get_int_b4(y->qs, iqs + i + QI4_1);
-        sumi = vec_dot_q4_q8_1_accumulate(v[i], u0, u1, sumi);
-    }
-    const float2 ds8f = __half22float2(y->ds);
-    return sumi * (dm.x * ds8f.x) + (dm.y * ds8f.y) / (QI8_1 / (VDR_Q4_1_Q8_1_MMVQ * QR4_1));
-}
-
-static __device__ __forceinline__ float dot_q5_0(
-        const int (&vl)[VDR_Q5_0_Q8_1_MMVQ], const int (&vh)[VDR_Q5_0_Q8_1_MMVQ],
-        const float d, const block_q8_1 * y, const int iqs) {
-    int sumi = 0;
-#pragma unroll
-    for (int i = 0; i < VDR_Q5_0_Q8_1_MMVQ; ++i) {
-        const int u0 = get_int_b4(y->qs, iqs + i);
-        const int u1 = get_int_b4(y->qs, iqs + i + QI5_0);
-        sumi = vec_dot_q5_q8_1_accumulate(vl[i], vh[i], u0, u1, sumi);
-    }
-    const float2 ds8f = __half22float2(y->ds);
-    return d * (sumi * ds8f.x - (16*VDR_Q5_0_Q8_1_MMVQ/QI5_0) * ds8f.y);
-}
-
-static __device__ __forceinline__ float dot_q5_1(
-        const int (&vl)[VDR_Q5_1_Q8_1_MMVQ], const int (&vh)[VDR_Q5_1_Q8_1_MMVQ],
-        const float2 dm, const block_q8_1 * y, const int iqs) {
-    int sumi = 0;
-#pragma unroll
-    for (int i = 0; i < VDR_Q5_1_Q8_1_MMVQ; ++i) {
-        const int u0 = get_int_b4(y->qs, iqs + i);
-        const int u1 = get_int_b4(y->qs, iqs + i + QI5_1);
-        sumi = vec_dot_q5_q8_1_accumulate(vl[i], vh[i], u0, u1, sumi);
-    }
-    const float2 ds8f = __half22float2(y->ds);
-    return sumi * (dm.x * ds8f.x) + (dm.y * ds8f.y) / (QI8_1 / (VDR_Q5_1_Q8_1_MMVQ * QR5_1));
-}
-
-static __device__ __forceinline__ float dot_q2_K(
-        const int (&v)[VDR_Q2_K_Q8_1_MMVQ], const int (&scales)[2], const float2 dm,
-        const block_q8_1 * y, const int bq8_offset, const int iqs8) {
-    float sumf_d = 0.0f;
-    float sumf_m = 0.0f;
-#pragma unroll
-    for (int i = 0; i < QR2_K; ++i) {
-        const int sc = scales[i/2] >> (16*(i%2));
-        int sumi_d = 0;
-        int sumi_m = 0;
-        const float d8 = __low2float(y[bq8_offset + i].ds);
-#pragma unroll
-        for (int j = 0; j < VDR_Q2_K_Q8_1_MMVQ; ++j) {
-            const int u = get_int_b4(y[bq8_offset + i].qs, iqs8 + j);
-            vec_dot_q2_K_q8_1_accumulate(v[j], u, 2*i, sumi_d, sumi_m);
-        }
-        sumf_d += d8 * (sumi_d * (sc & 0xF));
-        sumf_m += d8 * (sumi_m * ((sc >> 4) & 0xF));
-    }
-    return dm.x*sumf_d - dm.y*sumf_m;
-}
-
-static __device__ __forceinline__ float dot_nvfp4(
-        const int2 (&v0)[VDR_NVFP4_Q8_1_MMVQ/2], const int2 (&v1)[VDR_NVFP4_Q8_1_MMVQ/2],
-        const int (&sc)[VDR_NVFP4_Q8_1_MMVQ/2], const block_q8_1 * y, const int iqs) {
-    float sum = 0.0f;
-#pragma unroll
-    for (int i = 0; i < VDR_NVFP4_Q8_1_MMVQ/2; ++i) {
-        const int is = (iqs + 2*i) >> 1;
-        const block_q8_1 * yb = y + (is >> 1);
-        const int i8 = (is & 1) << 2;
-        int sumi = vec_dot_table_16_q8_1_accumulate(
-            v0[i].x, v0[i].y, get_int_b4(yb->qs, i8 + 0), get_int_b4(yb->qs, i8 + 2), 0);
-        sumi = vec_dot_table_16_q8_1_accumulate(
-            v1[i].x, v1[i].y, get_int_b4(yb->qs, i8 + 1), get_int_b4(yb->qs, i8 + 3), sumi);
-        const float d = ggml_cuda_ue4m3_to_fp32(sc[i]) * __low2float(yb->ds);
-        sum += d * float(sumi);
-    }
-    return sum;
-}
-
 template <ggml_type type>
 static __device__ __forceinline__ void step(
         const void * x, const block_q8_1 * y, const int weight_idx, const int kbx,
@@ -226,8 +60,8 @@ static __device__ __forceinline__ void step(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (j < valid_cols) {
-                sum[j][0] += dot_q3_K(vl, vh, scales, d,
-                    y + j*stride_y + kbx*(QK_K/QK8_1), bq8_offset, iqs8);
+                sum[j][0] += vec_dot_q3_K_q8_1_impl_mmvq<true>(vl, vh, nullptr, scales, d, nullptr,
+                    y + j*stride_y + kbx*(QK_K/QK8_1) + bq8_offset, iqs8);
             }
         }
     } else if constexpr (type == GGML_TYPE_Q5_K) {
@@ -257,29 +91,12 @@ static __device__ __forceinline__ void step(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (j < valid_cols) {
-                sum[j][0] += dot_q5_K(vl, vh, sc, m, dm,
+                sum[j][0] += vec_dot_q5_K_q8_1_impl_vmmq<true>(vl, vh, nullptr, sc, m, dm, nullptr,
                     y + j*stride_y + kbx*(QK_K/QK8_1), bq8_offset, iqs8);
             }
         }
     } else if constexpr (type == GGML_TYPE_IQ4_NL) {
-        const int iqs8 = iqs % QI8_1;
-        const block_iq4_nl * bx = vec_dot_iq4_nl_block(x, weight_idx);
-        int v0[VDR_IQ4_NL_Q8_1_MMVQ];
-        int v1[VDR_IQ4_NL_Q8_1_MMVQ];
-#pragma unroll
-        for (int l = 0; l < VDR_IQ4_NL_Q8_1_MMVQ; ++l) {
-            const int2 v = vec_dot_iq4_nl_load(bx, iqs8 + l);
-            v0[l] = v.x;
-            v1[l] = v.y;
-        }
-        const float d = __half2float(bx->d);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            if (j < valid_cols) {
-                sum[j][0] += dot_table(v0, v1, 1, d,
-                    y + j*stride_y + kbx*(QK4_NL/QK8_1), iqs8);
-            }
-        }
+        vec_dot_iq4_nl_q8_1<4>(x, y + kbx*(QK4_NL/QK8_1), weight_idx, iqs % QI8_1, stride_y, valid_cols, sum);
     } else if constexpr (type == GGML_TYPE_IQ4_XS) {
         const block_iq4_xs * bx = (const block_iq4_xs *) x + weight_idx;
         int v0[4];
@@ -295,8 +112,9 @@ static __device__ __forceinline__ void step(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (j < valid_cols) {
-                sum[j][0] += dot_table(v0, v1, ls - 32, d,
-                    y + j*stride_y + kbx*(QK_K/QK8_1) + iqs/4, 0);
+                const block_q8_1 * yj = y + j*stride_y + kbx*(QK_K/QK8_1) + iqs/4;
+                const int sumi = vec_dot_iq4_xs_q8_1_sum<true>(nullptr, yj, iqs, v0, v1);
+                sum[j][0] += d * __low2float(yj->ds) * (sumi * (ls - 32));
             }
         }
     } else if constexpr (type == GGML_TYPE_IQ3_S) {
@@ -319,8 +137,8 @@ static __device__ __forceinline__ void step(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (j < valid_cols) {
-                sum[j][0] += dot_iq3_s(grid_l, grid_h, ls, d,
-                    y + j*stride_y + kbx*(QK_K/QK8_1) + iqs/2);
+                sum[j][0] += vec_dot_iq3_s_q8_1_impl<true>(nullptr,
+                    y + j*stride_y + kbx*(QK_K/QK8_1) + iqs/2, iqs, grid_l, grid_h, ls, d);
             }
         }
     } else if constexpr (type == GGML_TYPE_Q4_0) {
@@ -334,8 +152,8 @@ static __device__ __forceinline__ void step(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (j < valid_cols) {
-                sum[j][0] += dot_q4_0(v, d,
-                    y + j*stride_y + kbx*(QK4_0/QK8_1), iqs);
+                sum[j][0] += vec_dot_q4_q5_q8_1<GGML_TYPE_Q4_0, VDR_Q4_0_Q8_1_MMVQ, true>(
+                    v, nullptr, d, nullptr, nullptr, y + j*stride_y + kbx*(QK4_0/QK8_1), iqs);
             }
         }
     } else if constexpr (type == GGML_TYPE_Q4_1) {
@@ -349,8 +167,8 @@ static __device__ __forceinline__ void step(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (j < valid_cols) {
-                sum[j][0] += dot_q4_1(v, dm,
-                    y + j*stride_y + kbx*(QK4_1/QK8_1), iqs);
+                sum[j][0] += vec_dot_q4_q5_q8_1<GGML_TYPE_Q4_1, VDR_Q4_1_Q8_1_MMVQ, true>(
+                    v, nullptr, dm, nullptr, nullptr, y + j*stride_y + kbx*(QK4_1/QK8_1), iqs);
             }
         }
     } else if constexpr (type == GGML_TYPE_Q5_0) {
@@ -366,8 +184,8 @@ static __device__ __forceinline__ void step(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (j < valid_cols) {
-                sum[j][0] += dot_q5_0(vl, vh, d,
-                    y + j*stride_y + kbx*(QK5_0/QK8_1), iqs);
+                sum[j][0] += vec_dot_q4_q5_q8_1<GGML_TYPE_Q5_0, VDR_Q5_0_Q8_1_MMVQ, true>(
+                    vl, vh, d, nullptr, nullptr, y + j*stride_y + kbx*(QK5_0/QK8_1), iqs);
             }
         }
     } else if constexpr (type == GGML_TYPE_Q5_1) {
@@ -383,8 +201,8 @@ static __device__ __forceinline__ void step(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (j < valid_cols) {
-                sum[j][0] += dot_q5_1(vl, vh, dm,
-                    y + j*stride_y + kbx*(QK5_1/QK8_1), iqs);
+                sum[j][0] += vec_dot_q4_q5_q8_1<GGML_TYPE_Q5_1, VDR_Q5_1_Q8_1_MMVQ, true>(
+                    vl, vh, dm, nullptr, nullptr, y + j*stride_y + kbx*(QK5_1/QK8_1), iqs);
             }
         }
     } else if constexpr (type == GGML_TYPE_Q2_K) {
@@ -404,8 +222,8 @@ static __device__ __forceinline__ void step(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (j < valid_cols) {
-                sum[j][0] += dot_q2_K(v, scales, dm,
-                    y + j*stride_y + kbx*(QK_K/QK8_1), bq8_offset, iqs8);
+                sum[j][0] += vec_dot_q2_K_q8_1_impl_mmvq<true>(v, nullptr, scales, dm, nullptr,
+                    y + j*stride_y + kbx*(QK_K/QK8_1) + bq8_offset, iqs8);
             }
         }
     } else if constexpr (type == GGML_TYPE_MXFP4) {
@@ -422,8 +240,7 @@ static __device__ __forceinline__ void step(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (j < valid_cols) {
-                sum[j][0] += dot_table(v0, v1, 1, d,
-                    y + j*stride_y + kbx*(QK_MXFP4/QK8_1), iqs);
+                sum[j][0] += vec_dot_mxfp4_q8_1_impl<true>(nullptr, y + j*stride_y + kbx*(QK_MXFP4/QK8_1), iqs, v0, v1, d);
             }
         }
     } else if constexpr (type == GGML_TYPE_NVFP4) {
@@ -442,8 +259,8 @@ static __device__ __forceinline__ void step(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (j < valid_cols) {
-                sum[j][0] += dot_nvfp4(v0, v1, sc,
-                    y + j*stride_y + kbx*(QK_NVFP4/QK8_1), iqs);
+                sum[j][0] += vec_dot_nvfp4_q8_1_impl<true>(nullptr,
+                    y + j*stride_y + kbx*(QK_NVFP4/QK8_1), iqs, v0, v1, sc);
             }
         }
     } else {
