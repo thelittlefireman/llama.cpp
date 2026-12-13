@@ -1020,8 +1020,10 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
     return vec_dot_q2_K_q8_1_impl_mmvq(v, u, scales, bq2_K->dm, d8);
 }
 
-static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+template <int ncols>
+static __device__ __forceinline__ void vec_dot_q3_K_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int kbx, const int iqs,
+        const uint32_t stride_y, const int valid_cols, float (&sum)[ncols][1]) {
 
     const block_q3_K * bq3_K = (const block_q3_K *) vbq + kbx;
 
@@ -1048,19 +1050,35 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
         scales[l] = get_int_b2(bq3_K->scales, l) >> sc_shift;
     }
 
-    int    u[VDR_Q3_K_Q8_1_MMVQ*QR3_K];
-    float d8[QR3_K];
+    if constexpr (ncols == 1) {
+        int    u[VDR_Q3_K_Q8_1_MMVQ*QR3_K];
+        float d8[QR3_K];
 
 #pragma unroll
-    for (int i = 0; i < QR3_K; ++i) {
+        for (int i = 0; i < QR3_K; ++i) {
 #pragma unroll
-        for (int j = 0; j < VDR_Q3_K_Q8_1_MMVQ; ++j) {
-            u[VDR_Q3_K_Q8_1_MMVQ*i + j] = get_int_b4(bq8_1[bq8_offset + i].qs, iqs8 + j);
+            for (int j = 0; j < VDR_Q3_K_Q8_1_MMVQ; ++j) {
+                u[VDR_Q3_K_Q8_1_MMVQ*i + j] = get_int_b4(bq8_1[bq8_offset + i].qs, iqs8 + j);
+            }
+            d8[i] = __low2float(bq8_1[bq8_offset + i].ds);
         }
-        d8[i] = __low2float(bq8_1[bq8_offset + i].ds);
+        sum[0][0] = vec_dot_q3_K_q8_1_impl_mmvq(vl, vh, u, scales, d, d8);
+    } else {
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            if (j < valid_cols) {
+                sum[j][0] += vec_dot_q3_K_q8_1_impl_mmvq<true>(vl, vh, nullptr, scales, d, nullptr,
+                    bq8_1 + j*stride_y + bq8_offset, iqs8);
+            }
+        }
     }
+}
 
-    return vec_dot_q3_K_q8_1_impl_mmvq(vl, vh, u, scales, d, d8);
+static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    float sum[1][1];
+    vec_dot_q3_K_q8_1<1>(vbq, bq8_1, kbx, iqs, 0, 1, sum);
+    return sum[0][0];
 }
 
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1(

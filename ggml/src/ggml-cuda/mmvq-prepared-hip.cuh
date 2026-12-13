@@ -40,30 +40,7 @@ static __device__ __forceinline__ void step(
             }
         }
     } else if constexpr (type == GGML_TYPE_Q3_K) {
-        const int bq8_offset = QR3_K*(iqs/(QI3_K/2));
-        const int iqs8 = iqs % QI8_1;
-        const int sc_shift = 8*(iqs8/(QI8_1/2)) + 4*(iqs/(QI3_K/2));
-        const block_q3_K * bx = (const block_q3_K *) x + weight_idx;
-        int vl[VDR_Q3_K_Q8_1_MMVQ];
-        int vh[VDR_Q3_K_Q8_1_MMVQ];
-#pragma unroll
-        for (int j = 0; j < VDR_Q3_K_Q8_1_MMVQ; ++j) {
-            vl[j] = get_int_b2(bx->qs, iqs + j);
-            vh[j] = get_int_b2(bx->hmask, iqs8 + j) >> bq8_offset;
-        }
-        int scales[3];
-#pragma unroll
-        for (int l = 0; l < 3; ++l) {
-            scales[l] = get_int_b2(bx->scales, l) >> sc_shift;
-        }
-        const float d = bx->d;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            if (j < valid_cols) {
-                sum[j][0] += vec_dot_q3_K_q8_1_impl_mmvq<true>(vl, vh, nullptr, scales, d, nullptr,
-                    y + j*stride_y + kbx*(QK_K/QK8_1) + bq8_offset, iqs8);
-            }
-        }
+        vec_dot_q3_K_q8_1<4>(x, y + kbx*(QK_K/QK8_1), weight_idx, iqs, stride_y, valid_cols, sum);
     } else if constexpr (type == GGML_TYPE_Q5_K) {
         const int bq8_offset = QR5_K*((iqs/2)/(QI8_1/2));
         const int iqs8 = (iqs/2)%4;
