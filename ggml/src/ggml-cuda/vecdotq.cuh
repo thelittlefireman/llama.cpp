@@ -984,19 +984,6 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
     return vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMVQ>(v, u, bq8_0->d, __low2half(bq8_1->ds));
 }
 
-static __device__ __forceinline__ void load_q2_K_mmvq_weights(
-        const block_q2_K * bx, const int iqs, const int iqs8, int (&v)[VDR_Q2_K_Q8_1_MMVQ], int (&scales)[2]) {
-#pragma unroll
-    for (int j = 0; j < VDR_Q2_K_Q8_1_MMVQ; ++j) {
-        v[j] = get_int_b4(bx->qs, iqs + j);
-    }
-
-    // scale of shift i is byte 2*i + (iqs8 >= QI8_1/2) of the 8 bytes for this half
-    const int sc_shift = 8 * (iqs8 / (QI8_1/2));
-    scales[0] = get_int_b4(bx->scales, 2*(iqs / QI8_1) + 0) >> sc_shift;
-    scales[1] = get_int_b4(bx->scales, 2*(iqs / QI8_1) + 1) >> sc_shift;
-}
-
 static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -1007,8 +994,16 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
     const int iqs8 = iqs % QI8_1;
 
     int v[VDR_Q2_K_Q8_1_MMVQ];
+#pragma unroll
+    for (int j = 0; j < VDR_Q2_K_Q8_1_MMVQ; ++j) {
+        v[j] = get_int_b4(bq2_K->qs, iqs + j);
+    }
+
+    // scale of shift i is byte 2*i + (iqs8 >= QI8_1/2) of the 8 bytes for this half
+    const int sc_shift = 8 * (iqs8 / (QI8_1/2));
     int scales[2];
-    load_q2_K_mmvq_weights(bq2_K, iqs, iqs8, v, scales);
+    scales[0] = get_int_b4(bq2_K->scales, 2*(iqs / QI8_1) + 0) >> sc_shift;
+    scales[1] = get_int_b4(bq2_K->scales, 2*(iqs / QI8_1) + 1) >> sc_shift;
 
     int    u[VDR_Q2_K_Q8_1_MMVQ*QR2_K];
     float d8[QR2_K];

@@ -185,10 +185,16 @@ static __device__ __forceinline__ void step(
     } else if constexpr (type == GGML_TYPE_Q2_K) {
         const int bq8_offset = QR2_K*(iqs/QI8_1);
         const int iqs8 = iqs % QI8_1;
+        const int sc_shift = 8*(iqs8/(QI8_1/2));
         const block_q2_K * bx = (const block_q2_K *) x + weight_idx;
         int v[VDR_Q2_K_Q8_1_MMVQ];
+#pragma unroll
+        for (int j = 0; j < VDR_Q2_K_Q8_1_MMVQ; ++j) {
+            v[j] = get_int_b4(bx->qs, iqs + j);
+        }
         int scales[2];
-        load_q2_K_mmvq_weights(bx, iqs, iqs8, v, scales);
+        scales[0] = get_int_b4(bx->scales, 2*(iqs/QI8_1) + 0) >> sc_shift;
+        scales[1] = get_int_b4(bx->scales, 2*(iqs/QI8_1) + 1) >> sc_shift;
         const float2 dm = __half22float2(bx->dm);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
