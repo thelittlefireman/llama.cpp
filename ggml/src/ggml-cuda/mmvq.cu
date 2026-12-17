@@ -532,6 +532,9 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
     } else if (table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_CDNA) {
         switch (ncols_dst) {
             case 1:
+                if (table_id == MMVQ_PARAMETERS_GCN && !small_k && type == GGML_TYPE_Q2_K) {
+                    return 1;
+                }
                 return 2;
             case 2:
             case 3:
@@ -685,8 +688,8 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
             case GGML_TYPE_Q3_K:
             case GGML_TYPE_IQ4_NL:
             case GGML_TYPE_Q4_K:
-                return 2;
             case GGML_TYPE_Q2_K:
+                return 2;
             case GGML_TYPE_Q4_0:
                 return has_fusion ? 2 : 4;
             case GGML_TYPE_Q5_K:
@@ -1352,7 +1355,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const auto should_use_small_k = [&](int c_ncols_dst) {
         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
-        const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
+        // Use the small-K geometry to preserve the two-wave cutoff on GCN.
+        const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id, /*small_k=*/ table_id == MMVQ_PARAMETERS_GCN);
         bool       use    = nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp;
 
         constexpr std::array<ggml_type, 2> iq_slow_turing = {

@@ -495,7 +495,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
-    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+    // Keep this dense-only: the fusion selector also sees expert counts. MMVQ reads two rows per block here.
+    const bool use_mmvq_vega20 = cc == GGML_CUDA_CC_VEGA20 && ne01 % 2 == 0 && ne11 >= 6 && ne11 <= MMVQ_MAX_BATCH_SIZE &&
+                                (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_IQ4_XS);
+    if (!use_mmq_few && (use_mmvq_vega20 || ggml_cuda_should_use_mmvq(src0->type, cc, ne11))) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;
