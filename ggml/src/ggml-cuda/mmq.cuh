@@ -477,7 +477,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back(
 
 // has_fusion: x and x_gate are the up and gate weights.
 // dst is a tensor of type type_dst, offset_dst is the offset of the tile in its values.
-template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion>
+template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion, bool tiled = false>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const char * __restrict__ x_gate, const int offset_x, const int * __restrict__ y,
         const int * __restrict__ ids_dst, void * __restrict__ dst, const int64_t offset_dst, float * __restrict__ tmp_fixup,
@@ -494,6 +494,12 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int              I          = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
     constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback, prec_src1, has_fusion>();
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
+#if defined(GCN)
+    // Skip only inside tiled kernels, including native tiling without a Stream-K variant.
+    // Large accumulator arrays can spill when branching inside the unrolled loop.
+    constexpr bool check_cols = tiled && !fixup && !fallback && !has_fusion &&
+        J*I / (nwarps*warp_size) <= 16 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K);
+#endif
 
     extern __shared__ int data_mul_mat_q[];
     int * tile_y = data_mul_mat_q + J;
@@ -529,7 +535,22 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, 0);
+#if defined(GCN)
+        if constexpr (check_cols) {
+            if constexpr (type == GGML_TYPE_Q4_K) {
+                ggml_cuda_mmq_vec_dot_q4_K_q8_1_dp4a<type, J, fallback>(tile_x, tile_y, sum, 0, tile_y_j_sup);
+            }
+            if constexpr (type == GGML_TYPE_Q5_K) {
+                ggml_cuda_mmq_vec_dot_q5_K_q8_1_dp4a<type, J, fallback>(tile_x, tile_y, sum, 0, tile_y_j_sup);
+            }
+            if constexpr (type == GGML_TYPE_Q6_K) {
+                ggml_cuda_mmq_vec_dot_q6_K_q8_1_dp4a<type, J, fallback>(tile_x, tile_y, sum, 0, tile_y_j_sup);
+            }
+        } else
+#endif
+        {
+            vec_dot(tile_x, tile_y, sum, 0);
+        }
 
         __syncthreads();
 
@@ -545,7 +566,22 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+#if defined(GCN)
+        if constexpr (check_cols) {
+            if constexpr (type == GGML_TYPE_Q4_K) {
+                ggml_cuda_mmq_vec_dot_q4_K_q8_1_dp4a<type, J, fallback>(tile_x, tile_y, sum, MMQ_TILE_NE_K, tile_y_j_sup);
+            }
+            if constexpr (type == GGML_TYPE_Q5_K) {
+                ggml_cuda_mmq_vec_dot_q5_K_q8_1_dp4a<type, J, fallback>(tile_x, tile_y, sum, MMQ_TILE_NE_K, tile_y_j_sup);
+            }
+            if constexpr (type == GGML_TYPE_Q6_K) {
+                ggml_cuda_mmq_vec_dot_q6_K_q8_1_dp4a<type, J, fallback>(tile_x, tile_y, sum, MMQ_TILE_NE_K, tile_y_j_sup);
+            }
+        } else
+#endif
+        {
+            vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+        }
 
         __syncthreads();
     }
@@ -731,7 +767,7 @@ static __global__ void mul_mat_q(
         const float * gate_scale_tile = gate_scale && ids_dst ? gate_scale + zt : gate_scale;
 
         constexpr bool fixup = false;
-        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion>
+        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion, true>
             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, ncols_y, stride_col_dst,
              tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, type_dst);

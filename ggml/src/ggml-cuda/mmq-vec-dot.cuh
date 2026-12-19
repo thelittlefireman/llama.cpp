@@ -908,8 +908,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_K_q8_1_dp4a(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+// With no column bound this also matches the common four-argument vec_dot function pointer.
+template <ggml_type type, int J, bool fallback, typename... Bounds> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_K_q8_1_dp4a(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const Bounds... bounds) {
+    static_assert(sizeof...(bounds) <= 1, "expected at most one column bound");
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
@@ -928,6 +930,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
+            if constexpr (sizeof...(bounds) == 1) {
+                const int j_sup = (bounds, ...);
+                if ((J == 8 ? j : j0) >= j_sup) {
+                    break;
+                }
+            }
 
 #pragma unroll
             for (int i0 = 0; i0 < I; i0 += warp_size) {
@@ -943,8 +951,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q5_K_q8_1_dp4a(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+template <ggml_type type, int J, bool fallback, typename... Bounds> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q5_K_q8_1_dp4a(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const Bounds... bounds) {
+    static_assert(sizeof...(bounds) <= 1, "expected at most one column bound");
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
@@ -963,6 +972,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
+            if constexpr (sizeof...(bounds) == 1) {
+                const int j_sup = (bounds, ...);
+                if (j >= j_sup) {
+                    break;
+                }
+            }
 
 #pragma unroll
             for (int i0 = 0; i0 < I; i0 += warp_size) {
@@ -978,8 +993,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q6_K_q8_1_dp4a(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+template <ggml_type type, int J, bool fallback, typename... Bounds> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q6_K_q8_1_dp4a(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const Bounds... bounds) {
+    static_assert(sizeof...(bounds) <= 1, "expected at most one column bound");
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
@@ -997,7 +1013,19 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
+            if constexpr (sizeof...(bounds) == 1 && J > 32) {
+                const int j_sup = (bounds, ...);
+                if (j0 >= j_sup) {
+                    break;
+                }
+            }
             const int j = j0 + threadIdx.y;
+            if constexpr (sizeof...(bounds) == 1 && J <= 32) {
+                const int j_sup = (bounds, ...);
+                if (j >= j_sup) {
+                    break;
+                }
+            }
 
 #pragma unroll
             for (int i0 = 0; i0 < I; i0 += warp_size) {
