@@ -846,12 +846,19 @@ static __device__ __forceinline__ float vec_dot_tq1_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_tq1_0 * bq = (const block_tq1_0 *) vbq + kbx;
+#ifdef GCN
+    // TQ blocks are aligned to 2 bytes. Word 12 holds qh for iqs >= 4.
+    const int w_04 = get_int_b2(bq, iqs);
+    const int w_56 = get_int_b2(bq, 8 + (iqs & 3));
+    const int w_7  = get_int_b2(bq, 8 + min(iqs, 4));
+#else
     const int odd = ((uintptr_t) bq->qs >> 1) & 1;
     const uint32_t * p = (const uint32_t *)((const char *) bq->qs - 2 * odd);
 
     const int w_04 = ggml_cuda_tq_load_u32(p, iqs, odd);
     const int w_56 = ggml_cuda_tq_load_u32(p, 8 + (iqs & 3), odd);
     const int w_7  = (iqs < 4) ? w_56 : ggml_cuda_tq_load_u32(p, 12, odd);
+#endif // GCN
 
     int v_lo = w_04 & 0x00FF00FF;
     int v_hi = (w_04 >> 8) & 0x00FF00FF;
@@ -942,6 +949,10 @@ static __device__ __forceinline__ float vec_dot_tq2_0_q8_1(
     const block_q8_1 * bq8_half = bq8_1 + 4 * c;
 
     const block_tq2_0 * bq = (const block_tq2_0 *) vbq + kbx;
+#ifdef GCN
+    const int my_w0 = get_int_b2(bq->qs, j + 0);
+    const int my_w1 = get_int_b2(bq->qs, j + 1);
+#else
     const int odd = ((uintptr_t) bq->qs >> 1) & 1;
     const uint32_t * p = (const uint32_t *)((const char *) bq->qs - 2 * odd);
 
@@ -951,6 +962,7 @@ static __device__ __forceinline__ float vec_dot_tq2_0_q8_1(
 
     const int my_w0 = ggml_cuda_tq_funnelshift_r(p0, p1, odd);
     const int my_w1 = ggml_cuda_tq_funnelshift_r(p1, p2, odd);
+#endif // GCN
 
     float sumf = 0.0f;
 
