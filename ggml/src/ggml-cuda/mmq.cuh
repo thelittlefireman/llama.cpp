@@ -686,6 +686,26 @@ static __global__ void mul_mat_q_stream_k_fixup(
         return;
     }
 
+    // Only GB10 with J == 128 selects the tile order at runtime.
+#if __CUDA_ARCH__ == GGML_CUDA_CC_GB10
+    constexpr bool jiwz_available = J == 128;
+#else
+    constexpr bool jiwz_available = false;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_GB10
+
+    int it, wt, zt, jt;
+    if (jiwz_available && ntizw.z != 0) {
+        mmq_get_tile_indices<MMQ_ITER_ORDER_JIWZ>(fastdiv(kbc0, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
+    } else {
+        mmq_get_tile_indices<MMQ_ITER_ORDER_IWZJ>(fastdiv(kbc0, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
+    }
+
+    // Empty expert tiles never write partial sums.
+    const ggml_cuda_mm_id_tile_spec tsj = ids_dst ? tile_spec[jt] : ggml_cuda_mm_id_tile_spec{};
+    if (ids_dst && tsj.col_high <= tsj.col_low) {
+        return;
+    }
+
     bool any_fixup = false;
 
     // Iterate over previous blocks and sum up partial sums written to fixup buffer.
@@ -724,20 +744,6 @@ static __global__ void mul_mat_q_stream_k_fixup(
         return;
     }
 
-    // Only GB10 with J == 128 selects the tile order at runtime.
-#if __CUDA_ARCH__ == GGML_CUDA_CC_GB10
-    constexpr bool jiwz_available = J == 128;
-#else
-    constexpr bool jiwz_available = false;
-#endif // __CUDA_ARCH__ == GGML_CUDA_CC_GB10
-
-    int it, wt, zt, jt;
-    if (jiwz_available && ntizw.z != 0) {
-        mmq_get_tile_indices<MMQ_ITER_ORDER_JIWZ>(fastdiv(kbc0, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
-    } else {
-        mmq_get_tile_indices<MMQ_ITER_ORDER_IWZJ>(fastdiv(kbc0, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
-    }
-
     if (!ids_dst) {
         const int64_t offset_dst = (int64_t) wt*stride_sample_dst + (int64_t) zt*stride_channel_dst + (int64_t) jt*J*stride_col_dst + it*I;
         dst += offset_dst;
@@ -763,15 +769,9 @@ static __global__ void mul_mat_q_stream_k_fixup(
     }
 
     __shared__ int ids_dst_shared[J];
-    const ggml_cuda_mm_id_tile_spec tsj = tile_spec[jt];
-    zt                 = tsj.expert;
     const int col_low  = tsj.col_low;
     const int col_high = tsj.col_high;
     const int j_sup    = col_high - col_low;
-
-    if (j_sup <= 0) {
-        return;
-    }
 
     for (int j = threadIdx.y*warp_size + threadIdx.x; j < J; j += nwarps*warp_size) {
         ids_dst_shared[j] = ids_dst[col_low + j];
