@@ -228,14 +228,14 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back(
 
 // has_fusion: x and x_gate are the up and gate weights.
 // dst is a tensor of type type_dst, offset_dst is the offset of the tile in its values.
-template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion, bool is_moe>
-static __device__ __forceinline__ void mul_mat_q_process_tile(
-        const char * __restrict__ x, const char * __restrict__ x_gate, const int offset_x, const int * __restrict__ y,
+template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion, bool skip_cols, int J_dot = J>
+static __device__ __forceinline__ void mul_mat_q_process_tile_impl(
+        const int tile_y_j_sup, const char * __restrict__ x, const char * __restrict__ x_gate, const int offset_x, const int * __restrict__ y,
         const int * __restrict__ ids_dst, void * __restrict__ dst, const int64_t offset_dst, float * __restrict__ tmp_fixup,
         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
         const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
-        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const ggml_type type_dst) {
+        const int tile_x_i_max, const int kb0_start, const int kb0_stop, const ggml_type type_dst) {
     static_assert(!(fixup && has_fusion), "the fused gate/up path does not split K");
     static_assert(!(fallback && has_fusion), "the fused gate/up path needs nrows_x % 128 == 0");
 
@@ -244,8 +244,6 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int              qk         = ggml_cuda_type_traits<type>::qk;
     constexpr int              I          = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
 
-    // Stream-K fixup computes the full tile, including for experts.
-    constexpr bool skip_cols = is_moe && !fixup;
     constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback, prec_src1, has_fusion, skip_cols>();
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1, skip_cols>();
 
@@ -268,105 +266,50 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     float sum[J*I / (nwarps*warp_size)] = {0.0f};
 
 #ifdef GCN
-    if constexpr (skip_cols && J >= 32) {
-        auto run_k = [&](const int j_sup) __attribute__((always_inline)) {
-            constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
-
-            for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-                load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
-                {
-                    const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
-#pragma unroll
-                    for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                        int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                        tile_y[l] = by0[l];
-                    }
-                }
-
-                __syncthreads();
-
-                vec_dot(tile_x, tile_y, sum, 0, j_sup);
-
-                __syncthreads();
-
-                {
-                    const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
-#pragma unroll
-                    for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                        int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                        tile_y[l] = by0[l];
-                    }
-                }
-
-                __syncthreads();
-
-                vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K, j_sup);
-
-                __syncthreads();
-            }
-        };
-
-        // Use the same bound for the whole block across the barriers.
-        constexpr int step = GGML_PAD(J / (J >= 80 ? 4 : 2), nwarps);
-        if (tile_y_j_sup <= step) {
-            run_k(step);
-        } else if (2*step < J && tile_y_j_sup <= 2*step) {
-            run_k(2*step);
-        } else if (3*step < J && tile_y_j_sup <= 3*step) {
-            run_k(3*step);
-        } else {
-            run_k(J);
-        }
-    } else
+    constexpr int j_sup = J_dot;
+#else
+    int j_sup = skip_cols ? tile_y_j_sup : J;
+    if constexpr (skip_cols && !ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).use_mma()) {
+        // DP4A visits j0 + threadIdx.y. Compute the exclusive limit on j0 once per warp and tile.
+        j_sup -= int(threadIdx.y);
+    }
 #endif // GCN
-    {
-        int j_sup = skip_cols ? tile_y_j_sup : J;
-        if constexpr (skip_cols && !ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).use_mma()) {
-            // DP4A visits j0 + threadIdx.y. Compute the exclusive limit on j0 once per warp and tile.
-            j_sup -= int(threadIdx.y);
-#ifdef GCN
-            j_sup = __builtin_amdgcn_readfirstlane(j_sup);
-#endif // GCN
+
+    constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
+
+    for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+        load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+        {
+            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+#pragma unroll
+            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+                tile_y[l] = by0[l];
+            }
         }
 
-        constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
+        __syncthreads();
 
-        for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-            load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
-            {
-                const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+        vec_dot(tile_x, tile_y, sum, 0, j_sup);
+
+        __syncthreads();
+
+        {
+            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
 #pragma unroll
-                for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                    int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
 
-                    tile_y[l] = by0[l];
-                }
+                tile_y[l] = by0[l];
             }
-
-            __syncthreads();
-
-            vec_dot(tile_x, tile_y, sum, 0, j_sup);
-
-            __syncthreads();
-
-            {
-                const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
-#pragma unroll
-                for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                    int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                    tile_y[l] = by0[l];
-                }
-            }
-
-            __syncthreads();
-
-            vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K, j_sup);
-
-            __syncthreads();
         }
+
+        __syncthreads();
+
+        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K, j_sup);
+
+        __syncthreads();
     }
 
     if (fixup) {
@@ -390,6 +333,37 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         default:
             __trap(); // the host code allows F32 and BF16 results only
     }
+}
+
+// Choose one bound for the whole block before K. Write-back always uses the exact number of columns.
+template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion, bool is_moe, typename... Args>
+static __device__ __forceinline__ void mul_mat_q_process_tile(const int tile_y_j_sup, Args... args) {
+#ifdef GCN
+    if constexpr (is_moe && !fixup) {
+        constexpr int nwarps = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / ggml_cuda_get_physical_warp_size();
+        static_assert(J % nwarps == 0, "GCN MMQ tile width must be a multiple of the wave count");
+
+        constexpr int groups = J / nwarps;
+        constexpr int j_lo   = ((groups + 1) / 3) * nwarps;
+        constexpr int j_hi   = J - j_lo;
+
+        // Test the upper bound first so full tiles need only one comparison.
+        if constexpr (j_lo > 0 && j_hi < J) {
+            if (tile_y_j_sup <= j_hi) {
+                if constexpr (j_lo < j_hi) {
+                    if (tile_y_j_sup <= j_lo) {
+                        return mul_mat_q_process_tile_impl<type, J, fallback, fixup, prec_src1, has_fusion, true, j_lo>(tile_y_j_sup, args...);
+                    }
+                }
+                return mul_mat_q_process_tile_impl<type, J, fallback, fixup, prec_src1, has_fusion, true, j_hi>(tile_y_j_sup, args...);
+            }
+        }
+    }
+    constexpr bool skip_cols = false;
+#else
+    constexpr bool skip_cols = is_moe && !fixup;
+#endif // GCN
+    mul_mat_q_process_tile_impl<type, J, fallback, fixup, prec_src1, has_fusion, skip_cols>(tile_y_j_sup, args...);
 }
 
 
@@ -551,9 +525,9 @@ static __global__ void mul_mat_q(
 
         constexpr bool fixup = false;
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion, is_moe>
-            (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
+            (col_high - col_low, x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, ncols_y, stride_col_dst,
-             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, type_dst);
+             tile_x_i_max, 0, blocks_per_ne00.z, type_dst);
         return;
     }
 
@@ -629,9 +603,9 @@ static __global__ void mul_mat_q(
 
         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false, is_moe>
-            (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
+            (col_high - col_low, x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
-             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst);
+             tile_x_i_max, kb0_start, kb0_stop, type_dst);
 
         kbc += blocks_per_ne00.z;
         kbc -= fastmodulo(kbc, blocks_per_ne00);
@@ -697,9 +671,9 @@ static __global__ void mul_mat_q(
 
     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false, is_moe>
-        (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
+        (col_high - col_low, x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
          glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
-         tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst);
+         tile_x_i_max, kb0_start, kb0_stop, type_dst);
 }
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
