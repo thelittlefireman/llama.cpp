@@ -917,12 +917,18 @@ static __device__ __forceinline__ float vec_dot_tq1_0_q8_1(
     }
 
     {
+#ifdef GCN
+        // Select 81 for the last digit of qs or 3^(iqs - 4) for qh.
+        const int p3_7 = ggml_hip_perm(0x1B090301u, 0x51515151u, iqs) & 0xFF;
+#else
         static constexpr int p3_7_table[8] = {81, 81, 81, 81, 1, 3, 9, 27};
+        const int p3_7 = p3_7_table[iqs];
+#endif // GCN
         const int u7 = get_int_b4(bq8_1[7].qs, iqs);
         const float2 ds8f = __half22float2(bq8_1[7].ds);
         sumy += ds8f.y;
 
-        const int s4 = ggml_cuda_tq1_0_digits4(w_7, p3_7_table[iqs]);
+        const int s4 = ggml_cuda_tq1_0_digits4(w_7, p3_7);
         const int sumi = ggml_cuda_dp4a(s4, u7, 0);
         sumf += ds8f.x * sumi;
     }
