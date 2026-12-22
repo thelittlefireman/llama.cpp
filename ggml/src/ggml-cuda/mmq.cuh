@@ -267,50 +267,106 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     float sum[J*I / (nwarps*warp_size)] = {0.0f};
 
-    int j_sup = skip_cols ? tile_y_j_sup : J;
-    if constexpr (skip_cols && !ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).use_mma()) {
-        // DP4A visits j0 + threadIdx.y. Compute the exclusive limit on j0 once per warp and tile.
-        j_sup -= int(threadIdx.y);
 #ifdef GCN
-        j_sup = __builtin_amdgcn_readfirstlane(j_sup);
+    if constexpr (skip_cols && J >= 32) {
+        auto run_k = [&](const int j_sup) __attribute__((always_inline)) {
+            constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
+
+            for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+                load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+                {
+                    const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+#pragma unroll
+                    for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                        int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+                        tile_y[l] = by0[l];
+                    }
+                }
+
+                __syncthreads();
+
+                vec_dot(tile_x, tile_y, sum, 0, j_sup);
+
+                __syncthreads();
+
+                {
+                    const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+#pragma unroll
+                    for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                        int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+                        tile_y[l] = by0[l];
+                    }
+                }
+
+                __syncthreads();
+
+                vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K, j_sup);
+
+                __syncthreads();
+            }
+        };
+
+        // Use the same bound for the whole block across the barriers.
+        constexpr int step = GGML_PAD(J / (J >= 80 ? 4 : 2), nwarps);
+        if (tile_y_j_sup <= step) {
+            run_k(step);
+        } else if (2*step < J && tile_y_j_sup <= 2*step) {
+            run_k(2*step);
+        } else if (3*step < J && tile_y_j_sup <= 3*step) {
+            run_k(3*step);
+        } else {
+            run_k(J);
+        }
+    } else
 #endif // GCN
-    }
-
-    constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
-
-    for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-        load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
-        {
-            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
-#pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                tile_y[l] = by0[l];
-            }
+    {
+        int j_sup = skip_cols ? tile_y_j_sup : J;
+        if constexpr (skip_cols && !ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).use_mma()) {
+            // DP4A visits j0 + threadIdx.y. Compute the exclusive limit on j0 once per warp and tile.
+            j_sup -= int(threadIdx.y);
+#ifdef GCN
+            j_sup = __builtin_amdgcn_readfirstlane(j_sup);
+#endif // GCN
         }
 
-        __syncthreads();
+        constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
-        vec_dot(tile_x, tile_y, sum, 0, j_sup);
-
-        __syncthreads();
-
-        {
-            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+        for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+            load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+            {
+                const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
 #pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+                for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                    int l = l0 + threadIdx.y*warp_size + threadIdx.x;
 
-                tile_y[l] = by0[l];
+                    tile_y[l] = by0[l];
+                }
             }
+
+            __syncthreads();
+
+            vec_dot(tile_x, tile_y, sum, 0, j_sup);
+
+            __syncthreads();
+
+            {
+                const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+#pragma unroll
+                for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                    int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+                    tile_y[l] = by0[l];
+                }
+            }
+
+            __syncthreads();
+
+            vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K, j_sup);
+
+            __syncthreads();
         }
-
-        __syncthreads();
-
-        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K, j_sup);
-
-        __syncthreads();
     }
 
     if (fixup) {
