@@ -13,7 +13,8 @@
 
 typedef void (*ggml_cuda_mmq_load_tiles_t)(const char * __restrict__ x, const char * __restrict__ x_gate, int * x_tile,
     const int kbx0, const int i_max, const int stride);
-typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00);
+typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum,
+    const int k00, const int j_sup);
 
 #include "mmq-load-tiles.cuh"
 #include "mmq-vec-dot.cuh"
@@ -263,6 +264,9 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     float sum[J*I / (nwarps*warp_size)] = {0.0f};
 
+    // Expert tiles and the dense tail can be short. Stream-K fixup needs the full tile.
+    const int j_sup = fixup ? J : tile_y_j_sup;
+
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
@@ -279,7 +283,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, 0);
+        vec_dot(tile_x, tile_y, sum, 0, j_sup);
 
         __syncthreads();
 
@@ -295,7 +299,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K, j_sup);
 
         __syncthreads();
     }
