@@ -7,31 +7,11 @@
 
 using namespace ggml_cuda_mma;
 
-// Early exit increases register pressure for some GCN tiles. Keep the per-column check where it avoids spills.
-static constexpr __device__ bool ggml_cuda_mmq_use_wave_limit(ggml_type type, int J, bool fallback) {
-#ifdef GCN
-    switch (type) {
-        case GGML_TYPE_Q2_0:  return J != 16 || fallback;
-        case GGML_TYPE_Q2_K:  return fallback ? J != 48 : (J != 16 && J != 64);
-        case GGML_TYPE_Q4_K:  return fallback ? (J != 16 && J < 48) : J < 40;
-        case GGML_TYPE_Q5_K:  return fallback ? (J != 8 && J != 64) : J != 40;
-        case GGML_TYPE_Q6_K:  return J != 64;
-        case GGML_TYPE_Q8_0:  return J < 96;
-        case GGML_TYPE_NVFP4: return J != 40 && !(J == 32 && fallback);
-        default:              return true;
-    }
-#else
-    GGML_UNUSED_VARS(type, J, fallback);
-    return false;
-#endif // GCN
-}
-
 template <ggml_type type, int J, bool fallback, bool is_moe> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_0_q8_1(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_sup) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
-    constexpr bool wave_limit = is_moe && ggml_cuda_mmq_use_wave_limit(type, J, fallback);
 
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     constexpr int max_cpy     = ggml_cuda_get_max_cpy_bytes();
@@ -48,11 +28,8 @@ template <ggml_type type, int J, bool fallback, bool is_moe> static __device__ _
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
-            if (wave_limit && j0 >= j_sup) {
+            if (is_moe && j0 >= j_sup) {
                 break;
-            }
-            if (is_moe && !wave_limit && j >= j_sup) {
-                continue;
             }
 
 #pragma unroll
@@ -97,7 +74,6 @@ template <ggml_type type, int J, bool fallback, bool is_moe> static __device__ _
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
-    constexpr bool wave_limit = is_moe && ggml_cuda_mmq_use_wave_limit(type, J, fallback);
 
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     constexpr int max_cpy     = ggml_cuda_get_max_cpy_bytes();
@@ -114,11 +90,8 @@ template <ggml_type type, int J, bool fallback, bool is_moe> static __device__ _
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
-            if (wave_limit && j0 >= j_sup) {
+            if (is_moe && j0 >= j_sup) {
                 break;
-            }
-            if (is_moe && !wave_limit && j >= j_sup) {
-                continue;
             }
 
 #pragma unroll
@@ -321,7 +294,6 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
-    constexpr bool wave_limit = is_moe && ggml_cuda_mmq_use_wave_limit(type, J, fallback);
 
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     constexpr int padding     = ggml_cuda_mmq_get_sram_padding(ggml_cuda_mmq_get_sram_layout(type, J, fallback, GGML_PREC_Q8));
@@ -335,11 +307,8 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
-            if (wave_limit && j0 >= j_sup) {
+            if (is_moe && j0 >= j_sup) {
                 break;
-            }
-            if (is_moe && !wave_limit && j >= j_sup) {
-                continue;
             }
 
 #pragma unroll
@@ -521,7 +490,6 @@ template <ggml_type type, int J, bool fallback, bool is_moe> static __device__ _
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
-    constexpr bool wave_limit = is_moe && ggml_cuda_mmq_use_wave_limit(type, J, fallback);
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     constexpr int padding     = ggml_cuda_mmq_get_sram_padding(ggml_cuda_mmq_get_sram_layout(type, J, fallback, GGML_PREC_Q8));
 
@@ -535,11 +503,8 @@ template <ggml_type type, int J, bool fallback, bool is_moe> static __device__ _
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
-            if (wave_limit && j0 >= j_sup) {
+            if (is_moe && j0 >= j_sup) {
                 break;
-            }
-            if (is_moe && !wave_limit && j >= j_sup) {
-                continue;
             }
 
 #pragma unroll
@@ -731,7 +696,6 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool is_moe
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
-    constexpr bool wave_limit = is_moe && ggml_cuda_mmq_use_wave_limit(type, J, fallback);
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     constexpr int padding     = ggml_cuda_mmq_get_sram_padding(ggml_cuda_mmq_get_sram_layout(type, J, fallback, GGML_PREC_Q8));
 
@@ -747,11 +711,8 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool is_moe
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
-            if (wave_limit && j0 >= j_sup) {
+            if (is_moe && j0 >= j_sup) {
                 break;
-            }
-            if (is_moe && !wave_limit && j >= j_sup) {
-                continue;
             }
 
 #pragma unroll
@@ -955,7 +916,6 @@ template <ggml_type type, int J, bool fallback, bool is_moe> static __device__ _
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
-    constexpr bool wave_limit = is_moe && ggml_cuda_mmq_use_wave_limit(type, J, fallback);
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     constexpr int padding     = ggml_cuda_mmq_get_sram_padding(ggml_cuda_mmq_get_sram_layout(type, J, fallback, GGML_PREC_Q8));
 
@@ -972,11 +932,8 @@ template <ggml_type type, int J, bool fallback, bool is_moe> static __device__ _
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
-            if (wave_limit && j0 >= j_sup) {
+            if (is_moe && j0 >= j_sup) {
                 break;
-            }
-            if (is_moe && !wave_limit && j >= j_sup) {
-                continue;
             }
 
 #pragma unroll
