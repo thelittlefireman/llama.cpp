@@ -1527,28 +1527,38 @@ static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
     const int       qs_packed = get_int_b4(bq1->qs, iqs);
     const uint8_t * qs        = (const uint8_t *) &qs_packed;
 
-    int   sumi[2] = {0};
+    int sumi[2] = {0};
+#ifndef GCN
     float sumf[2] = {0.0f};
+#endif // !GCN
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int qhl = bq1->qh[2*iqs + l0/4] >> (4 * ((l0/2) % 2));
 
         const int grid = iq1s_grid_gpu[qs[l0/2] | ((qhl & 0x07) << 8)];
 
+#ifdef GCN
+        // Fold the delta into each signed byte: 8*q - 9 or 8*q - 7 for q in {0, 1, 2}.
+        const uint32_t lut = (qhl & 8) ? 0x0007FFF7u : 0x000901F9u;
+        const int grid0 = ggml_hip_perm(0, lut, grid & 0x03030303u);
+        const int grid1 = ggml_hip_perm(0, lut, (grid >> 4) & 0x03030303u);
+#else
         const int grid0 = (grid >> 0) & 0x0F0F0F0F;
         const int grid1 = (grid >> 4) & 0x0F0F0F0F;
+#endif // GCN
 
         const int u0 = get_int_b4(bq8_1[iqs].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs].qs, l0 + 1);
 
         sumi[l0/4] = ggml_cuda_dp4a(grid0, u0, sumi[l0/4]);
         sumi[l0/4] = ggml_cuda_dp4a(grid1, u1, sumi[l0/4]);
-
+#ifndef GCN
         const float delta = -1.0f + IQ1M_DELTA - (qhl & 0x08) * (2.0f*IQ1M_DELTA/0x08);
         int sumy = 0;
         sumy = ggml_cuda_dp4a(u0, 0x01010101, sumy);
         sumy = ggml_cuda_dp4a(u1, 0x01010101, sumy);
         sumf[l0/4] += delta*sumy;
+#endif // !GCN
     }
 
     const uint16_t * sc = (const uint16_t *) bq1->scales;
@@ -1560,7 +1570,11 @@ static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
     const int tmp = sc[iqs/2] >> (6*(iqs%2));
     const int sc0 = 2*((tmp >> 0) & 0x07) + 1;
     const int sc1 = 2*((tmp >> 3) & 0x07) + 1;
+#ifdef GCN
+    return (d * 0.125f) * (sumi[0] * sc0 + sumi[1] * sc1);
+#else
     return d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
+#endif // GCN
 }
 
 #define VDR_IQ4_NL_Q8_1_MMVQ 2
