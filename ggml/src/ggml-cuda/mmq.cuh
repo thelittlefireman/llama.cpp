@@ -267,7 +267,13 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     float sum[J*I / (nwarps*warp_size)] = {0.0f};
 
-    const int j_sup = skip_cols ? tile_y_j_sup : J;
+    int j_sup = skip_cols ? tile_y_j_sup : J;
+#ifdef GCN
+    // Each wave visits j0 + threadIdx.y. Compute its exclusive limit on j0 once per tile.
+    if constexpr (skip_cols && ggml_cuda_mmq_use_wave_limit(type, J, fallback)) {
+        j_sup = __builtin_amdgcn_readfirstlane(tile_y_j_sup - int(threadIdx.y));
+    }
+#endif // GCN
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
