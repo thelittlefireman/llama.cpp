@@ -98,7 +98,7 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, con
 static __device__ __forceinline__ int2 ggml_cuda_unpack_q5(const uint32_t ql, const uint32_t qh) {
     int qs0 = (ql >> 0) & 0x0F0F0F0F;
     int qs1 = (ql >> 4) & 0x0F0F0F0F;
-#ifdef GCN
+#ifdef GGML_USE_HIP
     // Multiply by 1 + 2^7 + 2^14 + 2^21 to place the four high bits at bit 4 of each byte.
     qs0 |= __umul24(((qh >>  0) & 0xF) << 4, 0x00204081u) & 0x10101010;
     qs1 |= __umul24(((qh >> 16) & 0xF) << 4, 0x00204081u) & 0x10101010;
@@ -111,7 +111,7 @@ static __device__ __forceinline__ int2 ggml_cuda_unpack_q5(const uint32_t ql, co
     qs1 |= (qh >>  5) & 0x00001000;
     qs1 |= (qh <<  2) & 0x00100000;
     qs1 |= (qh <<  9) & 0x10000000;
-#endif // GCN
+#endif // GGML_USE_HIP
     return make_int2(qs0, qs1);
 }
 
