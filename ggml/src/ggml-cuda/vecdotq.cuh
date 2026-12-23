@@ -95,23 +95,21 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, con
 #endif
 }
 
+static __device__ __forceinline__ uint32_t ggml_cuda_unpack_q5_high_bits(const uint32_t qh) {
+#ifdef GGML_USE_HIP
+    // Multiply by 1 + 2^7 + 2^14 + 2^21 to place the four high bits at bit 4 of each byte.
+    return __umul24((qh & 0xF) << 4, 0x00204081u) & 0x10101010;
+#else
+    return ((qh <<  4) & 0x00000010) | ((qh << 11) & 0x00001000) |
+           ((qh << 18) & 0x00100000) | ((qh << 25) & 0x10000000);
+#endif // GGML_USE_HIP
+}
+
 static __device__ __forceinline__ int2 ggml_cuda_unpack_q5(const uint32_t ql, const uint32_t qh) {
     int qs0 = (ql >> 0) & 0x0F0F0F0F;
     int qs1 = (ql >> 4) & 0x0F0F0F0F;
-#ifdef GGML_USE_HIP
-    // Multiply by 1 + 2^7 + 2^14 + 2^21 to place the four high bits at bit 4 of each byte.
-    qs0 |= __umul24(((qh >>  0) & 0xF) << 4, 0x00204081u) & 0x10101010;
-    qs1 |= __umul24(((qh >> 16) & 0xF) << 4, 0x00204081u) & 0x10101010;
-#else
-    qs0 |= (qh <<  4) & 0x00000010;
-    qs0 |= (qh << 11) & 0x00001000;
-    qs0 |= (qh << 18) & 0x00100000;
-    qs0 |= (qh << 25) & 0x10000000;
-    qs1 |= (qh >> 12) & 0x00000010;
-    qs1 |= (qh >>  5) & 0x00001000;
-    qs1 |= (qh <<  2) & 0x00100000;
-    qs1 |= (qh <<  9) & 0x10000000;
-#endif // GGML_USE_HIP
+    qs0 |= ggml_cuda_unpack_q5_high_bits(qh >>  0);
+    qs1 |= ggml_cuda_unpack_q5_high_bits(qh >> 16);
     return make_int2(qs0, qs1);
 }
 
