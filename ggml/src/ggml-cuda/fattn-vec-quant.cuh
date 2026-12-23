@@ -163,7 +163,7 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_1(
     return sum;
 }
 
-template<int D, int nthreads, bool use_mul24>
+template<int D, int nthreads>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q5_0(
     const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
 
@@ -190,14 +190,7 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q5_0(
             ggml_cuda_memcpy_1<sizeof(int), 2>(&vh, K_q5_0[ib].qh);
             vh >>= iqs8 * QI5_0;
 
-            if constexpr (use_mul24) {
-                v |= ggml_cuda_unpack_q5_high_bits(vh);
-            } else {
-                v |= (uint32_t(vh) <<  4) & 0x00000010; // 0 ->  4
-                v |= (uint32_t(vh) << 11) & 0x00001000; // 1 -> 12
-                v |= (uint32_t(vh) << 18) & 0x00100000; // 2 -> 20
-                v |= (uint32_t(vh) << 25) & 0x10000000; // 3 -> 28
-            }
+            v |= ggml_cuda_unpack_q5_high_bits(vh);
         }
 
         const int u = Q_q8[k_KQ_0/nthreads];
@@ -212,7 +205,7 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q5_0(
     return sum;
 }
 
-template<int D, int nthreads, bool use_mul24>
+template<int D, int nthreads>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q5_1(
     const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
 
@@ -239,14 +232,7 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q5_1(
             ggml_cuda_memcpy_1<sizeof(int)>(&vh, K_q5_1[ib].qh);
             vh >>= iqs8 * QI5_1;
 
-            if constexpr (use_mul24) {
-                v |= ggml_cuda_unpack_q5_high_bits(vh);
-            } else {
-                v |= (uint32_t(vh) <<  4) & 0x00000010; // 0 ->  4
-                v |= (uint32_t(vh) << 11) & 0x00001000; // 1 -> 12
-                v |= (uint32_t(vh) << 18) & 0x00100000; // 2 -> 20
-                v |= (uint32_t(vh) << 25) & 0x10000000; // 3 -> 28
-            }
+            v |= ggml_cuda_unpack_q5_high_bits(vh);
         }
 
         const int u = Q_q8[k_KQ_0/nthreads];
@@ -419,7 +405,7 @@ static __device__ __forceinline__ void dequantize_V_q4_1(const void * GGML_CUDA_
     }
 }
 
-template <typename T, int ne, bool use_mul24>
+template <typename T, int ne>
 static __device__ __forceinline__ void dequantize_V_q5_0(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
     const block_q5_0 * x = (const block_q5_0 *) vx;
 
@@ -436,14 +422,7 @@ static __device__ __forceinline__ void dequantize_V_q5_0(const void * GGML_CUDA_
 
     int qh;
     ggml_cuda_memcpy_1<sizeof(qh), 2>(&qh, x[ib].qh);
-    if constexpr (use_mul24) {
-        q |= ggml_cuda_unpack_q5_high_bits(qh >> idq);
-    } else {
-#pragma unroll
-        for (int l = 0; l < ne; ++l) {
-            q |= ((qh >> (idq + l)) & 0x00000001) << (8*l + 4);
-        }
-    }
+    q |= ggml_cuda_unpack_q5_high_bits(qh >> idq);
 
     q = __vsub4(q, 0x10101010);
 
@@ -472,7 +451,7 @@ static __device__ __forceinline__ void dequantize_V_q5_0(const void * GGML_CUDA_
     }
 }
 
-template <typename T, int ne, bool use_mul24>
+template <typename T, int ne>
 static __device__ __forceinline__ void dequantize_V_q5_1(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
     const block_q5_1 * x = (const block_q5_1 *) vx;
 
@@ -489,14 +468,7 @@ static __device__ __forceinline__ void dequantize_V_q5_1(const void * GGML_CUDA_
 
     int qh;
     ggml_cuda_memcpy_1<sizeof(qh)>(&qh, x[ib].qh);
-    if constexpr (use_mul24) {
-        q |= ggml_cuda_unpack_q5_high_bits(qh >> idq);
-    } else {
-#pragma unroll
-        for (int l = 0; l < ne; ++l) {
-            q |= ((qh >> (idq + l)) & 0x00000001) << (8*l + 4);
-        }
-    }
+    q |= ggml_cuda_unpack_q5_high_bits(qh >> idq);
 
     const int8_t * q8 = (const int8_t *) &q;
 
@@ -525,7 +497,7 @@ static __device__ __forceinline__ void dequantize_V_q5_1(const void * GGML_CUDA_
     }
 }
 
-template <ggml_type type_K, int D, int nthreads, bool use_mul24>
+template <ggml_type type_K, int D, int nthreads>
 constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
     if constexpr (type_K == GGML_TYPE_F16) {
         return vec_dot_fattn_vec_KQ_f16<D, nthreads>;
@@ -534,9 +506,9 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
     } else if constexpr (type_K == GGML_TYPE_Q4_1) {
         return vec_dot_fattn_vec_KQ_q4_1<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_Q5_0) {
-        return vec_dot_fattn_vec_KQ_q5_0<D, nthreads, use_mul24>;
+        return vec_dot_fattn_vec_KQ_q5_0<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_Q5_1) {
-        return vec_dot_fattn_vec_KQ_q5_1<D, nthreads, use_mul24>;
+        return vec_dot_fattn_vec_KQ_q5_1<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_Q8_0) {
         return vec_dot_fattn_vec_KQ_q8_0<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_BF16) {
@@ -549,7 +521,7 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
     }
 }
 
-template <ggml_type type_V, typename T, int ne, bool use_mul24 = false>
+template <ggml_type type_V, typename T, int ne>
 constexpr __device__ dequantize_V_t get_dequantize_V() {
     if constexpr (type_V == GGML_TYPE_F16) {
         return dequantize_V_f16<T, ne>;
@@ -558,9 +530,9 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
     } else if constexpr (type_V == GGML_TYPE_Q4_1) {
         return dequantize_V_q4_1<T, ne>;
     } else if constexpr (type_V == GGML_TYPE_Q5_0) {
-        return dequantize_V_q5_0<T, ne, use_mul24>;
+        return dequantize_V_q5_0<T, ne>;
     } else if constexpr (type_V == GGML_TYPE_Q5_1) {
-        return dequantize_V_q5_1<T, ne, use_mul24>;
+        return dequantize_V_q5_1<T, ne>;
     } else if constexpr (type_V == GGML_TYPE_Q8_0) {
         return dequantize_V_q8_0<T, ne>;
     } else if constexpr (type_V == GGML_TYPE_BF16) {
