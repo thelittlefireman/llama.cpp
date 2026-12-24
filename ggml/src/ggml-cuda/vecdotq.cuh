@@ -95,6 +95,24 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, con
 #endif
 }
 
+static __device__ __forceinline__ uint32_t ggml_cuda_unpack_q5_high_bits(const uint32_t qh) {
+#ifdef GGML_USE_HIP
+    // Multiply by 1 + 2^7 + 2^14 + 2^21 to place the four high bits at bit 4 of each byte.
+    return __umul24((qh & 0xF) << 4, 0x00204081u) & 0x10101010;
+#else
+    return ((qh <<  4) & 0x00000010) | ((qh << 11) & 0x00001000) |
+           ((qh << 18) & 0x00100000) | ((qh << 25) & 0x10000000);
+#endif // GGML_USE_HIP
+}
+
+static __device__ __forceinline__ int2 ggml_cuda_unpack_q5(const uint32_t ql, const uint32_t qh) {
+    int qs0 = (ql >> 0) & 0x0F0F0F0F;
+    int qs1 = (ql >> 4) & 0x0F0F0F0F;
+    qs0 |= ggml_cuda_unpack_q5_high_bits(qh >>  0);
+    qs1 |= ggml_cuda_unpack_q5_high_bits(qh >> 16);
+    return make_int2(qs0, qs1);
+}
+
 static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     // v is a 7 bit int, with the 8th sign being encodable as popcnt
     // with xor we can "correct" the bit instead of having to mask
@@ -186,19 +204,9 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_0_q8_1_imp
 
 #pragma unroll
     for (int i = 0; i < vdr; ++i) {
-        int vi0 = (vl[i] >>  0) & 0x0F0F0F0F; // lower 4 qs bits, still need qh as 5th bits
-        vi0    |= (vh[i] <<  4) & 0x00000010; // 0 ->  4
-        vi0    |= (vh[i] << 11) & 0x00001000; // 1 -> 12
-        vi0    |= (vh[i] << 18) & 0x00100000; // 2 -> 20
-        vi0    |= (vh[i] << 25) & 0x10000000; // 3 -> 28
-        sumi = ggml_cuda_dp4a(vi0, u[2*i+0], sumi); // SIMD dot product of quantized values
-
-        int vi1 = (vl[i] >>  4) & 0x0F0F0F0F; // upper 4 qs bits, still need qh as 5th bits
-        vi1    |= (vh[i] >> 12) & 0x00000010; // 16 ->  4
-        vi1    |= (vh[i] >>  5) & 0x00001000; // 17 -> 12
-        vi1    |= (vh[i] <<  2) & 0x00100000; // 18 -> 20
-        vi1    |= (vh[i] <<  9) & 0x10000000; // 19 -> 28
-        sumi = ggml_cuda_dp4a(vi1, u[2*i+1], sumi); // SIMD dot product of quantized values
+        const int2 v = ggml_cuda_unpack_q5(vl[i], vh[i]);
+        sumi = ggml_cuda_dp4a(v.x, u[2*i+0], sumi);
+        sumi = ggml_cuda_dp4a(v.y, u[2*i+1], sumi);
     }
 
     const float2 ds8f = __half22float2(ds8);
@@ -217,19 +225,9 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_1_q8_1_imp
 
 #pragma unroll
     for (int i = 0; i < vdr; ++i) {
-        int vi0 = (vl[i] >>  0) & 0x0F0F0F0F; // lower 4 qs bits, still need qh as 5th bits
-        vi0    |= (vh[i] <<  4) & 0x00000010; // 0 ->  4
-        vi0    |= (vh[i] << 11) & 0x00001000; // 1 -> 12
-        vi0    |= (vh[i] << 18) & 0x00100000; // 2 -> 20
-        vi0    |= (vh[i] << 25) & 0x10000000; // 3 -> 28
-        sumi = ggml_cuda_dp4a(vi0, u[2*i+0], sumi); // SIMD dot product of quantized values
-
-        int vi1 = (vl[i] >>  4) & 0x0F0F0F0F; // upper 4 qs bits, still need qh as 5th bits
-        vi1    |= (vh[i] >> 12) & 0x00000010; // 16 ->  4
-        vi1    |= (vh[i] >>  5) & 0x00001000; // 17 -> 12
-        vi1    |= (vh[i] <<  2) & 0x00100000; // 18 -> 20
-        vi1    |= (vh[i] <<  9) & 0x10000000; // 19 -> 28
-        sumi = ggml_cuda_dp4a(vi1, u[2*i+1], sumi); // SIMD dot product of quantized values
+        const int2 v = ggml_cuda_unpack_q5(vl[i], vh[i]);
+        sumi = ggml_cuda_dp4a(v.x, u[2*i+0], sumi);
+        sumi = ggml_cuda_dp4a(v.y, u[2*i+1], sumi);
     }
 
 #ifdef FAST_FP16_AVAILABLE

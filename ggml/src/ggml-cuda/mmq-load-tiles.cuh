@@ -381,32 +381,26 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int kbx  = txi / QI5_0;
     const int kqsx = txi % QI5_0;
 
+    // Load the packed values together before unpacking them for LDS.
+    constexpr int n = (I + nrows*nwarps - 1) / (nrows*nwarps);
+    int rows[n];
+    int2 q[n];
 #pragma unroll
-    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
-        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
+    for (int l = 0; l < n; ++l) {
+        const int i = l*nrows*nwarps + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
+        rows[l] = fallback ? min(i, i_max) : i;
+        const block_q5_0 * bxi = (const block_q5_0 *) x + kbx0 + rows[l]*stride + kbx;
 
-        if (fallback) {
-            i = min(i, i_max);
-        }
+        q[l].x = get_int_b2(bxi->qs, kqsx);
+        q[l].y = get_int_b2(bxi->qh, 0);
+    }
 
-        const block_q5_0 * bxi = (const block_q5_0 *) x + kbx0 + i*stride + kbx;
-
-        const int ql = get_int_b2(bxi->qs, kqsx);
-        const int qh = get_int_b2(bxi->qh, 0) >> (4 * kqsx);
-
-        int qs0 = (ql >>  0)   & 0x0F0F0F0F;
-        qs0    |= (qh <<  4)   & 0x00000010;  // 0 ->  4
-        qs0    |= (qh << 11)   & 0x00001000;  // 1 -> 12
-        qs0    |= (qh << 18)   & 0x00100000;  // 2 -> 20
-        qs0    |= (qh << 25)   & 0x10000000;  // 3 -> 28
-        qs0     = __vsub4(qs0, 0x10101010); // subtract 16
-
-        int qs1 = (ql >>  4)   & 0x0F0F0F0F;
-        qs1    |= (qh >> 12)   & 0x00000010;  // 16 ->  4
-        qs1    |= (qh >>  5)   & 0x00001000;  // 17 -> 12
-        qs1    |= (qh <<  2)   & 0x00100000;  // 18 -> 20
-        qs1    |= (qh <<  9)   & 0x10000000;  // 19 -> 28
-        qs1     = __vsub4(qs1, 0x10101010); // subtract 16
+#pragma unroll
+    for (int l = 0; l < n; ++l) {
+        const int i = rows[l];
+        const int2 qs = ggml_cuda_unpack_q5(q[l].x, q[l].y >> (4 * kqsx));
+        const int qs0 = __vsub4(qs.x, 0x10101010);
+        const int qs1 = __vsub4(qs.y, 0x10101010);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         x_qs[i*sram_stride + kbx*(2*QI5_0) + kqsx + 0]     = qs0;
@@ -463,37 +457,31 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int kbx  = txi / QI5_1;
     const int kqsx = txi % QI5_1;
 
+    // Load the packed values together before unpacking them for LDS.
+    constexpr int n = (I + nrows*nwarps - 1) / (nrows*nwarps);
+    int rows[n];
+    int2 q[n];
 #pragma unroll
-    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
-        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
+    for (int l = 0; l < n; ++l) {
+        const int i = l*nrows*nwarps + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
+        rows[l] = fallback ? min(i, i_max) : i;
+        const block_q5_1 * bxi = (const block_q5_1 *) x + kbx0 + rows[l]*stride + kbx;
 
-        if (fallback) {
-            i = min(i, i_max);
-        }
+        q[l].x = get_int_b4(bxi->qs, kqsx);
+        q[l].y = get_int_b4(bxi->qh, 0);
+    }
 
-        const block_q5_1 * bxi = (const block_q5_1 *) x + kbx0 + i*stride + kbx;
-
-        const int ql = get_int_b4(bxi->qs, kqsx);
-        const int qh = get_int_b4(bxi->qh, 0) >> (4 * kqsx);
-
-        int qs0 = (ql >>  0) & 0x0F0F0F0F;
-        qs0    |= (qh <<  4) & 0x00000010; // 0 ->  4
-        qs0    |= (qh << 11) & 0x00001000; // 1 -> 12
-        qs0    |= (qh << 18) & 0x00100000; // 2 -> 20
-        qs0    |= (qh << 25) & 0x10000000; // 3 -> 28
-
-        int qs1 = (ql >>  4) & 0x0F0F0F0F;
-        qs1    |= (qh >> 12) & 0x00000010; // 16 ->  4
-        qs1    |= (qh >>  5) & 0x00001000; // 17 -> 12
-        qs1    |= (qh <<  2) & 0x00100000; // 18 -> 20
-        qs1    |= (qh <<  9) & 0x10000000; // 19 -> 28
+#pragma unroll
+    for (int l = 0; l < n; ++l) {
+        const int i = rows[l];
+        const int2 qs = ggml_cuda_unpack_q5(q[l].x, q[l].y >> (4 * kqsx));
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_qs[i*sram_stride + kbx*(2*QI5_1) + kqsx + 0]     = qs0;
-        x_qs[i*sram_stride + kbx*(2*QI5_1) + kqsx + QI5_1] = qs1;
+        x_qs[i*sram_stride + kbx*(2*QI5_1) + kqsx + 0]     = qs.x;
+        x_qs[i*sram_stride + kbx*(2*QI5_1) + kqsx + QI5_1] = qs.y;
 #else
-        x_qs[i*(2*MMQ_TILE_NE_K + 1) + kbx*(2*QI5_1) + kqsx + 0]     = qs0;
-        x_qs[i*(2*MMQ_TILE_NE_K + 1) + kbx*(2*QI5_1) + kqsx + QI5_1] = qs1;
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + kbx*(2*QI5_1) + kqsx + 0]     = qs.x;
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + kbx*(2*QI5_1) + kqsx + QI5_1] = qs.y;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
 

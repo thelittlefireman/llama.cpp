@@ -190,10 +190,7 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q5_0(
             ggml_cuda_memcpy_1<sizeof(int), 2>(&vh, K_q5_0[ib].qh);
             vh >>= iqs8 * QI5_0;
 
-            v |= (vh <<  4) & 0x00000010; // 0 ->  4
-            v |= (vh << 11) & 0x00001000; // 1 -> 12
-            v |= (vh << 18) & 0x00100000; // 2 -> 20
-            v |= (vh << 25) & 0x10000000; // 3 -> 28
+            v |= ggml_cuda_unpack_q5_high_bits(vh);
         }
 
         const int u = Q_q8[k_KQ_0/nthreads];
@@ -233,12 +230,9 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q5_1(
         {
             int vh;
             ggml_cuda_memcpy_1<sizeof(int)>(&vh, K_q5_1[ib].qh);
-            vh >>= iqs8 * QI5_0;
+            vh >>= iqs8 * QI5_1;
 
-            v |= (vh <<  4) & 0x00000010; // 0 ->  4
-            v |= (vh << 11) & 0x00001000; // 1 -> 12
-            v |= (vh << 18) & 0x00100000; // 2 -> 20
-            v |= (vh << 25) & 0x10000000; // 3 -> 28
+            v |= ggml_cuda_unpack_q5_high_bits(vh);
         }
 
         const int u = Q_q8[k_KQ_0/nthreads];
@@ -420,20 +414,15 @@ static __device__ __forceinline__ void dequantize_V_q5_0(const void * GGML_CUDA_
     const int     iqs   =  i0          % (QK5_0/2);
     const int     shift = (i0 % QK5_0) / (QK5_0/2);
 
-    int q;
+    int q = 0;
     static_assert(ne == 2 || ne == 4, "bad ne");
     ggml_cuda_memcpy_1<ne, 2>(&q, x[ib].qs + iqs);
     q >>= 4*shift;
     q &= 0x0F0F0F0F;
 
-    {
-        int qh;
-        ggml_cuda_memcpy_1<ne, 2>(&qh, x[ib].qh);
-#pragma unroll
-        for (int l = 0; l < ne; ++l) {
-            q |= ((qh >> (idq + l)) & 0x00000001) << (8*l + 4);
-        }
-    }
+    int qh;
+    ggml_cuda_memcpy_1<sizeof(qh), 2>(&qh, x[ib].qh);
+    q |= ggml_cuda_unpack_q5_high_bits(qh >> idq);
 
     q = __vsub4(q, 0x10101010);
 
@@ -471,20 +460,15 @@ static __device__ __forceinline__ void dequantize_V_q5_1(const void * GGML_CUDA_
     const int     iqs   =  i0          % (QK5_1/2);
     const int     shift = (i0 % QK5_1) / (QK5_1/2);
 
-    int q;
+    int q = 0;
     static_assert(ne == 2 || ne == 4, "bad ne");
     ggml_cuda_memcpy_1<ne>(&q, x[ib].qs + iqs);
     q >>= 4*shift;
     q &= 0x0F0F0F0F;
 
-    {
-        int qh;
-        ggml_cuda_memcpy_1<ne>(&qh, x[ib].qh);
-#pragma unroll
-        for (int l = 0; l < ne; ++l) {
-            q |= ((qh >> (idq + l)) & 0x00000001) << (8*l + 4);
-        }
-    }
+    int qh;
+    ggml_cuda_memcpy_1<sizeof(qh)>(&qh, x[ib].qh);
+    q |= ggml_cuda_unpack_q5_high_bits(qh >> idq);
 
     const int8_t * q8 = (const int8_t *) &q;
 
