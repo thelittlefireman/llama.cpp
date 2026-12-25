@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml-common.h"
+#include "common-math.cuh"
 #include "convert.cuh"
 
 static __device__ __forceinline__ int best_index_int8(int n, const int8_t * val, float x) {
@@ -149,7 +150,7 @@ static __device__ void quantize_f32_q8_0_block(const float * __restrict__ x, blo
 
     for (int j = 0; j < QK8_0; ++j) {
         const float x0 = x[j]*id;
-        y->qs[j] = roundf(x0);
+        y->qs[j] = ggml_cuda_round_q8(x0);
     }
 }
 

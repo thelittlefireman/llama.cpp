@@ -194,7 +194,7 @@ static __global__ void quantize_q8_1(
     amax = warp_reduce_max<QK8_1>(amax);
 
     const float  d = amax / 127.0f;
-    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    const int8_t q = amax == 0.0f ? 0 : ggml_cuda_round_q8(xi / d);
 
     const int sum = warp_reduce_sum<QK8_1, true>((int) q);
 
@@ -636,13 +636,21 @@ static __global__ void quantize_mmq_q8_1(
         amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
     }
 
+#if defined(GCN)
+    const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+#else
     const float d_inv = 127.0f / amax;
+#endif // defined(GCN)
     mmq_i8x4 q;
-    q.x = roundf(xi.x*d_inv);
-    q.y = roundf(xi.y*d_inv);
-    q.z = roundf(xi.z*d_inv);
-    q.w = roundf(xi.w*d_inv);
+    q.x = ggml_cuda_round_q8(xi.x*d_inv);
+    q.y = ggml_cuda_round_q8(xi.y*d_inv);
+    q.z = ggml_cuda_round_q8(xi.z*d_inv);
+    q.w = ggml_cuda_round_q8(xi.w*d_inv);
+#if defined(GCN)
+    const float d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+#else
     const float d = 1.0f / d_inv;
+#endif // defined(GCN)
 
     float sum = 0.0f;
     if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
@@ -764,10 +772,10 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
 
     const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
     mmq_i8x4 q;
-    q.x = roundf(xi.x*d_inv);
-    q.y = roundf(xi.y*d_inv);
-    q.z = roundf(xi.z*d_inv);
-    q.w = roundf(xi.w*d_inv);
+    q.x = ggml_cuda_round_q8(xi.x*d_inv);
+    q.y = ggml_cuda_round_q8(xi.y*d_inv);
+    q.z = ggml_cuda_round_q8(xi.z*d_inv);
+    q.w = ggml_cuda_round_q8(xi.w*d_inv);
     const float d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
 
     [[maybe_unused]] float sum = 0.0f;

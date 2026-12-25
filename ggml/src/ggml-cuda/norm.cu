@@ -259,10 +259,10 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                         amax = warp_reduce_max<8>(amax);
 
                         const float d = amax / 127.0f;
-                        const int8_t q0 = amax == 0.0f ? 0 : roundf(v.x / d);
-                        const int8_t q1 = amax == 0.0f ? 0 : roundf(v.y / d);
-                        const int8_t q2 = amax == 0.0f ? 0 : roundf(v.z / d);
-                        const int8_t q3 = amax == 0.0f ? 0 : roundf(v.w / d);
+                        const int8_t q0 = amax == 0.0f ? 0 : ggml_cuda_round_q8(v.x / d);
+                        const int8_t q1 = amax == 0.0f ? 0 : ggml_cuda_round_q8(v.y / d);
+                        const int8_t q2 = amax == 0.0f ? 0 : ggml_cuda_round_q8(v.z / d);
+                        const int8_t q3 = amax == 0.0f ? 0 : ggml_cuda_round_q8(v.w / d);
 
                         const int sum = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
 

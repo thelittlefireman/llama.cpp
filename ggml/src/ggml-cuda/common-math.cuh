@@ -29,6 +29,17 @@ struct ggml_cuda_unroll<1> {
     }
 };
 
+// Round a scaled Q8 value to nearest, breaking ties away from zero.
+static __device__ __forceinline__ int8_t ggml_cuda_round_q8(const float x) {
+#if defined(GCN)
+#pragma clang fp contract(off)
+    // The float just below 0.5 must round to zero. Adding 0.5f would round it up.
+    return (int8_t) (x + copysignf(0x1.fffffep-2f, x));
+#else
+    return (int8_t) roundf(x);
+#endif // defined(GCN)
+}
+
 static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, int c) {
 #if defined(GGML_USE_HIP)
 #if defined(CDNA) || defined(RDNA2) || defined(__gfx906__)
