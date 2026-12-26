@@ -331,11 +331,11 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
 }
 
-template <ggml_type type, ggml_prec prec_src1, bool is_moe>
+template <ggml_type type, ggml_prec prec_src1, bool skip_cols>
 void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);
 
-#define DECL_MMQ_CASE_IMPL(prefix, type, prec, is_moe) \
-    prefix template void mul_mat_q_case<type, prec, is_moe>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)
+#define DECL_MMQ_CASE_IMPL(prefix, type, prec, skip_cols) \
+    prefix template void mul_mat_q_case<type, prec, skip_cols>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)
 
 #define DECL_MMQ_CASES(prefix, type, prec) \
     DECL_MMQ_CASE_IMPL(prefix, type, prec, false); \
