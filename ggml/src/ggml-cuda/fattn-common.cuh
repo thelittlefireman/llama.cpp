@@ -44,6 +44,14 @@ struct fattn_bias_indexed {
     }
 };
 
+static __device__ __forceinline__ float fattn_expf(float x) {
+#ifdef GGML_USE_HIP
+    return __expf(x);
+#else
+    return expf(x);
+#endif // GGML_USE_HIP
+}
+
 // ggml-cpu returns zero for the 0/0 of a fully masked query.
 static __device__ __forceinline__ float fattn_normalize(float value, float rowsum) {
     return value == 0.0f && rowsum == 0.0f ? 0.0f : value/rowsum;
