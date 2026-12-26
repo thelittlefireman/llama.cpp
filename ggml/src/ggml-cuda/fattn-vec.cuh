@@ -277,14 +277,22 @@ static __global__ void flash_attn_ext_vec(
 
     const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
     const int32_t * rows = use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
+#if defined(GCN)
+    // Rebuild dense V addresses from the row index to keep fewer pointers live across tiles.
+    constexpr bool index_v = true;
+#else
+    constexpr bool index_v = use_kv_rows;
+#endif // defined(GCN)
     if constexpr (!use_kv_rows) {
         K += blockIdx.y*nthreads * s11;
+    }
+    if constexpr (!index_v) {
         V += blockIdx.y*nthreads * s21;
     }
     maskh += blockIdx.y*nthreads;
     for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
              // Increment pointers after each loop:
-             K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
+             K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += index_v ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
 
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.
@@ -359,10 +367,17 @@ static __global__ void flash_attn_ext_vec(
 
         ggml_cuda_syncwarp(); // Needed for KQ synchronization.
 
+#if defined(GCN)
+        // Limit register pressure for dense V and keep the existing unroll for indirect rows.
+        constexpr int unroll_v = use_kv_rows ? nthreads_V : 4;
+#pragma unroll unroll_v
+#else
 #pragma unroll
+#endif // defined(GCN)
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
             const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
-            const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
+            const int64_t row = use_kv_rows ? max(rows[k_VKQ_0 + k], 0) : k_VKQ_0 + k;
+            const char * V_row = V + (index_v ? row*s21 : k*s21);
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
             half2 KQ_k[ncols];
