@@ -74,11 +74,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
             const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale) {
     typedef ggml_cuda_float_type_t<type_dst> dst_t;
 
-#if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-    typedef tile<16, 16, int, DATA_LAYOUT_J_MAJOR> tile_C;
-#else
-    typedef tile<16,  8, int> tile_C;
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    typedef mmq_mma_tile_c<int> tile_C;
     static_assert(!has_fusion || tile_C::I == 2*GGML_CUDA_MMQ_FUSION_ROWS, "each C tile must hold one chunk of up rows and one of gate rows");
 
     constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, prec_src1);
@@ -228,7 +224,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back(
 
 // has_fusion: x and x_gate are the up and gate weights.
 // dst is a tensor of type type_dst, offset_dst is the offset of the tile in its values.
-template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion, bool skip_cols, int J_dot = J>
+template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion, int J_dot = J>
 static __device__ __forceinline__ void mul_mat_q_process_tile_impl(
         const int tile_y_j_sup, const char * __restrict__ x, const char * __restrict__ x_gate, const int offset_x, const int * __restrict__ y,
         const int * __restrict__ ids_dst, void * __restrict__ dst, const int64_t offset_dst, float * __restrict__ tmp_fixup,
@@ -244,6 +240,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile_impl(
     constexpr int              qk         = ggml_cuda_type_traits<type>::qk;
     constexpr int              I          = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
 
+    constexpr bool                       skip_cols  = J_dot < J;
     constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback, prec_src1, has_fusion, skip_cols>();
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1, skip_cols>();
 
@@ -265,16 +262,6 @@ static __device__ __forceinline__ void mul_mat_q_process_tile_impl(
 
     float sum[J*I / (nwarps*warp_size)] = {0.0f};
 
-#ifdef GCN
-    constexpr int j_sup = J_dot;
-#else
-    int j_sup = skip_cols ? tile_y_j_sup : J;
-    if constexpr (skip_cols && !ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).use_mma()) {
-        // DP4A visits j0 + threadIdx.y. Compute the exclusive limit on j0 once per warp and tile.
-        j_sup -= int(threadIdx.y);
-    }
-#endif // GCN
-
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
@@ -291,7 +278,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile_impl(
 
         __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, 0, j_sup);
+        vec_dot(tile_x, tile_y, sum, 0, J_dot);
 
         __syncthreads();
 
@@ -307,7 +294,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile_impl(
 
         __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K, j_sup);
+        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K, J_dot);
 
         __syncthreads();
     }
@@ -338,13 +325,17 @@ static __device__ __forceinline__ void mul_mat_q_process_tile_impl(
 // Choose one bound for the whole block before K. Write-back always uses the exact number of columns.
 template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion, bool skip_cols, typename... Args>
 static __device__ __forceinline__ void mul_mat_q_process_tile(const int tile_y_j_sup, Args... args) {
-#ifdef GCN
-    if constexpr (skip_cols && !fixup) {
-        constexpr int nwarps = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / ggml_cuda_get_physical_warp_size();
-        static_assert(J % nwarps == 0, "GCN MMQ tile width must be a multiple of the wave count");
+    constexpr ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, prec_src1);
+    if constexpr (skip_cols && !fixup && config.type != GGML_TYPE_COUNT) {
+        // Align each bound to a complete j0 iteration so all warps can stop at the same column.
+        typedef mmq_mma_tile_c<int> tile_C;
+        constexpr int nwarps = config.nthreads / ggml_cuda_get_physical_warp_size();
+        constexpr int ntx    = config.rows_per_warp() / tile_C::I;
+        constexpr int j_step = config.use_mma() ? ntx*tile_C::J : nwarps;
+        static_assert(J % j_step == 0, "MMQ tile width must be a multiple of the column step");
 
-        constexpr int groups = J / nwarps;
-        constexpr int j_lo   = ((groups + 1) / 3) * nwarps;
+        constexpr int groups = J / j_step;
+        constexpr int j_lo   = ((groups + 1) / 3) * j_step;
         constexpr int j_hi   = J - j_lo;
 
         // Test the upper bound first so full tiles need only one comparison.
@@ -352,18 +343,14 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(const int tile_y_j
             if (tile_y_j_sup <= j_hi) {
                 if constexpr (j_lo < j_hi) {
                     if (tile_y_j_sup <= j_lo) {
-                        return mul_mat_q_process_tile_impl<type, J, fallback, fixup, prec_src1, has_fusion, true, j_lo>(tile_y_j_sup, args...);
+                        return mul_mat_q_process_tile_impl<type, J, fallback, fixup, prec_src1, has_fusion, j_lo>(tile_y_j_sup, args...);
                     }
                 }
-                return mul_mat_q_process_tile_impl<type, J, fallback, fixup, prec_src1, has_fusion, true, j_hi>(tile_y_j_sup, args...);
+                return mul_mat_q_process_tile_impl<type, J, fallback, fixup, prec_src1, has_fusion, j_hi>(tile_y_j_sup, args...);
             }
         }
     }
-    constexpr bool dynamic_skip = false;
-#else
-    constexpr bool dynamic_skip = skip_cols && !fixup;
-#endif // GCN
-    mul_mat_q_process_tile_impl<type, J, fallback, fixup, prec_src1, has_fusion, dynamic_skip>(tile_y_j_sup, args...);
+    mul_mat_q_process_tile_impl<type, J, fallback, fixup, prec_src1, has_fusion>(tile_y_j_sup, args...);
 }
 
 

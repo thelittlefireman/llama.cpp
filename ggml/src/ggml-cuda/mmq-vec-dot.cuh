@@ -7,6 +7,12 @@
 
 using namespace ggml_cuda_mma;
 
+#if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+template <typename T> using mmq_mma_tile_c = tile<16, 16, T, DATA_LAYOUT_J_MAJOR>;
+#else
+template <typename T> using mmq_mma_tile_c = tile<16,  8, T>;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+
 template <ggml_type type, int J, bool fallback, bool skip_cols> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_0_q8_1(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_sup) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -147,9 +153,9 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
     const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_sup) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
-    typedef tile<16,  8, int, input_layout>        tile_A;
-    typedef tile<16,  8, int, input_layout>        tile_B;
-    typedef tile<16, 16, int, DATA_LAYOUT_J_MAJOR> tile_C;
+    typedef tile<16,  8, int, input_layout> tile_A;
+    typedef tile<16,  8, int, input_layout> tile_B;
+    typedef mmq_mma_tile_c<int>             tile_C;
 
     constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, GGML_PREC_Q8);
@@ -181,8 +187,8 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-            if (skip_cols && j0 + int(threadIdx.y % ntx)*tile_C::J >= j_sup) {
-                continue;
+            if (skip_cols && j0 >= j_sup) {
+                break;
             }
 
             tile_B B;
@@ -211,9 +217,9 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
         }
     }
 #elif defined(TURING_MMA_AVAILABLE)
-    typedef tile<16, 8, int> tile_A;
-    typedef tile< 8, 8, int> tile_B;
-    typedef tile<16, 8, int> tile_C;
+    typedef tile<16, 8, int>    tile_A;
+    typedef tile< 8, 8, int>    tile_B;
+    typedef mmq_mma_tile_c<int> tile_C;
 
     constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, GGML_PREC_Q8);
@@ -256,8 +262,8 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
 
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-        if (skip_cols && j0 + int(threadIdx.y % ntx)*tile_C::J >= j_sup) {
-            continue;
+        if (skip_cols && j0 >= j_sup) {
+            break;
         }
 
 #pragma unroll
@@ -357,9 +363,9 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_sup) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
-    typedef tile<16,  8, int, input_layout>        tile_A;
-    typedef tile<16,  8, int, input_layout>        tile_B;
-    typedef tile<16, 16, int, DATA_LAYOUT_J_MAJOR> tile_C;
+    typedef tile<16,  8, int, input_layout> tile_A;
+    typedef tile<16,  8, int, input_layout> tile_B;
+    typedef mmq_mma_tile_c<int>             tile_C;
 
     constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, GGML_PREC_Q8);
@@ -385,8 +391,8 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-            if (skip_cols && j0 + int(threadIdx.y % ntx)*tile_C::J >= j_sup) {
-                continue;
+            if (skip_cols && j0 >= j_sup) {
+                break;
             }
 
             tile_B B;
@@ -411,9 +417,9 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
         }
     }
 #elif defined(TURING_MMA_AVAILABLE)
-    typedef tile<16,  8, int> tile_A;
-    typedef tile< 8,  8, int> tile_B;
-    typedef tile<16,  8, int> tile_C;
+    typedef tile<16,  8, int>   tile_A;
+    typedef tile< 8,  8, int>   tile_B;
+    typedef mmq_mma_tile_c<int> tile_C;
 
     constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, GGML_PREC_Q8);
@@ -455,8 +461,8 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
 
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-        if (skip_cols && j0 + int(threadIdx.y % ntx)*tile_C::J >= j_sup) {
-            continue;
+        if (skip_cols && j0 >= j_sup) {
+            break;
         }
 
 #pragma unroll
@@ -561,9 +567,9 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool skip_c
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_sup) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
-    typedef tile<16,  4, int, input_layout>        tile_A;
-    typedef tile<16,  4, int, input_layout>        tile_B;
-    typedef tile<16, 16, int, DATA_LAYOUT_J_MAJOR> tile_C;
+    typedef tile<16,  4, int, input_layout> tile_A;
+    typedef tile<16,  4, int, input_layout> tile_B;
+    typedef mmq_mma_tile_c<int>             tile_C;
 
     constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, prec_src1);
     constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, prec_src1);
@@ -589,8 +595,8 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool skip_c
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-            if (skip_cols && j0 + int(threadIdx.y % ntx)*tile_C::J >= j_sup) {
-                continue;
+            if (skip_cols && j0 >= j_sup) {
+                break;
             }
 
             tile_B B;
@@ -614,10 +620,10 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool skip_c
     }
 #elif defined(TURING_MMA_AVAILABLE)
 
-    typedef tile<16, 4, int> tile_A;
-    typedef tile<16, 8, int> tile_A_8;
-    typedef tile< 8, 4, int> tile_B;
-    typedef tile<16, 8, int> tile_C;
+    typedef tile<16, 4, int>    tile_A;
+    typedef tile<16, 8, int>    tile_A_8;
+    typedef tile< 8, 4, int>    tile_B;
+    typedef mmq_mma_tile_c<int> tile_C;
 
     constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, prec_src1);
     constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, prec_src1);
@@ -659,8 +665,8 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool skip_c
 
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-        if (skip_cols && j0 + int(threadIdx.y % ntx)*tile_C::J >= j_sup) {
-            continue;
+        if (skip_cols && j0 >= j_sup) {
+            break;
         }
 
 #pragma unroll
@@ -754,9 +760,9 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_sup) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
-    typedef tile<16,  4, int, input_layout>        tile_A;
-    typedef tile<16,  4, int, input_layout>        tile_B;
-    typedef tile<16, 16, int, DATA_LAYOUT_J_MAJOR> tile_C;
+    typedef tile<16,  4, int, input_layout> tile_A;
+    typedef tile<16,  4, int, input_layout> tile_B;
+    typedef mmq_mma_tile_c<int>             tile_C;
 
     constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, GGML_PREC_Q8);
@@ -783,8 +789,8 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-            if (skip_cols && j0 + int(threadIdx.y % ntx)*tile_C::J >= j_sup) {
-                continue;
+            if (skip_cols && j0 >= j_sup) {
+                break;
             }
 
             tile_B B;
@@ -809,9 +815,9 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
     }
 #elif defined(TURING_MMA_AVAILABLE)
 
-    typedef tile<16, 4, int> tile_A;
-    typedef tile< 8, 4, int> tile_B;
-    typedef tile<16, 8, int> tile_C;
+    typedef tile<16, 4, int>    tile_A;
+    typedef tile< 8, 4, int>    tile_B;
+    typedef mmq_mma_tile_c<int> tile_C;
 
     constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, GGML_PREC_Q8);
@@ -869,8 +875,8 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
 
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-        if (skip_cols && j0 + int(threadIdx.y % ntx)*tile_C::J >= j_sup) {
-            continue;
+        if (skip_cols && j0 >= j_sup) {
+            break;
         }
 
         float tmp[ntx][tile_C::ne] = {{0.0f}};
@@ -989,9 +995,9 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
 template <ggml_type type, int J, bool fallback, bool skip_cols> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_fp4_fp4(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_sup) {
 
-    typedef tile<16, 8, int>   tile_A;
-    typedef tile<8,  8, int>   tile_B;
-    typedef tile<16, 8, float> tile_C;
+    typedef tile<16, 8, int>      tile_A;
+    typedef tile<8,  8, int>      tile_B;
+    typedef mmq_mma_tile_c<float> tile_C;
 
     constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q4);
     constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, GGML_PREC_Q4);
@@ -1026,8 +1032,8 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
 
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
-        if (skip_cols && j0 + int(threadIdx.y % ntx)*tile_C::J >= j_sup) {
-            continue;
+        if (skip_cols && j0 >= j_sup) {
+            break;
         }
 
         tile_B   B[nfrags];
