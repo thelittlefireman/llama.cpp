@@ -12,6 +12,7 @@
 #include <cooperative_groups/reduce.h>
 #endif // GGML_USE_HIP
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 
@@ -27,8 +28,7 @@ __device__ float __forceinline__ t2f32<half>(half val) {
 
 struct soft_max_params {
 
-    int64_t nheads;
-    uint32_t n_head_log2;
+    int64_t n_head_log2;
     int64_t ncols;
     int64_t nrows_x;
     int64_t nrows_y;
@@ -42,6 +42,10 @@ struct soft_max_params {
 
     int64_t ne12;
     int64_t ne13;
+#ifdef GGML_USE_HIP
+    uint3 ne12_fdv;
+    uint3 ne13_fdv;
+#endif // GGML_USE_HIP
     float scale;
     float max_bias;
     float m0;
@@ -55,30 +59,16 @@ struct soft_max_params {
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
 template <bool use_shared, int ncols_template, int block_size_template, typename T>
-static __global__ void soft_max_f32(
-        const float * x, const T * mask, const float * sinks, float * dst, const soft_max_params p) {
+static __device__ __forceinline__ void soft_max_f32_row(
+        const float * x, const T * mask, const float * sinks, float * dst, const soft_max_params & p,
+        const int64_t rowx, const int64_t i02, const float slope) {
     const int ncols = ncols_template == 0 ? p.ncols : ncols_template;
+    const int tid   = threadIdx.x;
 
-    const int tid  = threadIdx.x;
-
-    const int64_t i03 = blockIdx.z;
-    const int64_t i02 = blockIdx.y;
-    const int64_t i01 = blockIdx.x;
-
-    //TODO: noncontigous inputs/outputs
-    const int rowx = blockIdx.x + blockIdx.y * gridDim.x + blockIdx.z * gridDim.x * gridDim.y;
-
-    const int64_t i11 = i01;
-    const int64_t i12 = i02 % p.ne12;
-    const int64_t i13 = i03 % p.ne13;
-
-    x    += int64_t(rowx)*ncols;
-    mask += (i11*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(T) * (mask != nullptr);
-    dst  += int64_t(rowx)*ncols;
+    x   += rowx*ncols;
+    dst += rowx*ncols;
 
     const int block_size = block_size_template == 0 ? blockDim.x : block_size_template;
-
-    const float slope = get_alibi_slope(p.max_bias, i02, p.n_head_log2, p.m0, p.m1);
 
     extern __shared__ float data_soft_max_f32[];
     float * buf_iw = data_soft_max_f32; // shared memory buffer for inter-warp communication
@@ -144,6 +134,54 @@ static __global__ void soft_max_f32(
         dst[col] = vals[col] * inv_sum;
     }
 }
+
+template <bool use_shared, int ncols_template, int block_size_template, typename T>
+static __global__ void soft_max_f32(
+        const float * x, const T * mask, const float * sinks, float * dst, const soft_max_params p) {
+    const uint32_t i03 = blockIdx.z;
+    const uint32_t i02 = blockIdx.y;
+    const uint32_t i01 = blockIdx.x;
+    const int rowx = i01 + i02 * gridDim.x + i03 * gridDim.x * gridDim.y;
+
+#ifdef GGML_USE_HIP
+    const int64_t i12 = fastmodulo(i02, p.ne12_fdv);
+    const int64_t i13 = fastmodulo(i03, p.ne13_fdv);
+#else
+    const int64_t i12 = i02 % p.ne12;
+    const int64_t i13 = i03 % p.ne13;
+#endif
+    mask += (i01*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(T) * (mask != nullptr);
+
+    const float slope = get_alibi_slope(p.max_bias, i02, p.n_head_log2, p.m0, p.m1);
+    soft_max_f32_row<use_shared, ncols_template, block_size_template>(x, mask, sinks, dst, p, rowx, i02, slope);
+}
+
+#ifdef GGML_USE_HIP
+// Flatten large grids so neither the row index nor the mask dimensions are narrowed to 32 bits.
+template <typename T>
+static __global__ void soft_max_f32_large(
+        const float * x, const T * mask, const float * sinks, float * dst, const soft_max_params p) {
+    for (int64_t rowx = blockIdx.x; rowx < p.nrows_x; rowx += gridDim.x) {
+        const int64_t i023 = rowx / p.ne01;
+        const int64_t i02  = i023 % p.ne02;
+        const T * mask_row = mask;
+        if (mask) {
+            const int64_t i01 = rowx % p.ne01;
+            const int64_t i12 = i02 % p.ne12;
+            const int64_t i13 = (i023 / p.ne02) % p.ne13;
+            mask_row += (i01*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(T);
+        }
+
+        // get_alibi_slope takes a 32-bit head index.
+        float slope = 1.0f;
+        if (p.max_bias > 0.0f) {
+            slope = i02 < p.n_head_log2 ? powf(p.m0, i02 + 1) : powf(p.m1, 2*(i02 - p.n_head_log2) + 1);
+        }
+        soft_max_f32_row<false, 0, 0>(x, mask_row, sinks, dst, p, rowx, i02, slope);
+        __syncthreads(); // All warps must finish reading the reduction buffer before the next row.
+    }
+}
+#endif // GGML_USE_HIP
 
 #define CUDA_SOFT_MAX_SHORT_NCOLS 8
 
@@ -447,11 +485,23 @@ static void soft_max_f32_cuda(const float *                                x,
                               const T *                                    mask,
                               const float *                                sinks,
                               float *                                      dst,
-                              const soft_max_params &                      params,
+                              soft_max_params                              params,
                               cudaStream_t                                 stream,
                               [[maybe_unused]] ggml_backend_cuda_context & ctx) {
-    int nth = WARP_SIZE;
     const int64_t ncols_x = params.ncols;
+    int nth = WARP_SIZE;
+    while (nth < ncols_x && nth < CUDA_SOFT_MAX_BLOCK_SIZE) nth *= 2;
+
+#ifdef GGML_USE_HIP
+    GGML_ASSERT(params.ne12 > 0 && params.ne13 > 0);
+    // Each index is below nrows_x. Keep the sum in fastdiv within 32 bits and the shift below 32.
+    const bool wide_grid = ncols_x > CUDA_SOFT_MAX_SHORT_NCOLS && params.ne01 > UINT32_MAX / nth;
+    if (wide_grid || params.nrows_x > INT_MAX || params.ne12 > INT_MAX || params.ne13 > INT_MAX) {
+        const int blocks = std::min<int64_t>(params.nrows_x, 65535);
+        soft_max_f32_large<<<blocks, nth, WARP_SIZE*sizeof(float), stream>>>(x, mask, sinks, dst, params);
+        return;
+    }
+#endif // GGML_USE_HIP
 
     if (ncols_x <= CUDA_SOFT_MAX_SHORT_NCOLS && params.nrows_x <= INT_MAX) {
         const uint3 ne01_fdv = init_fastdiv_values(params.ne01);
@@ -462,7 +512,11 @@ static void soft_max_f32_cuda(const float *                                x,
         return;
     }
 
-    while (nth < ncols_x && nth < CUDA_SOFT_MAX_BLOCK_SIZE) nth *= 2;
+#ifdef GGML_USE_HIP
+    params.ne12_fdv = init_fastdiv_values(params.ne12);
+    params.ne13_fdv = init_fastdiv_values(params.ne13);
+#endif // GGML_USE_HIP
+
     const dim3 block_dims(nth,     1, 1);
     const dim3 block_nums(params.ne01, params.ne02, params.ne03);
     const size_t nbytes_shared = (GGML_PAD(ncols_x, WARP_SIZE) + WARP_SIZE)*sizeof(float);
@@ -486,7 +540,7 @@ static void soft_max_f32_cuda(const float *                                x,
             ggml_cuda_pool_alloc<float> tmp_sums_alloc(ctx.pool(), ggml_cuda_info().devices[id].nsm * sizeof(float));
 
             void * kernel_args[] = { (void *) &x, (void *) &dst, (void *) &tmp_maxs_alloc.ptr,
-                                     (void *) &tmp_sums_alloc.ptr, (void *) const_cast<soft_max_params *>(&params) };
+                                     (void *) &tmp_sums_alloc.ptr, (void *) &params };
 
             const int total_threads   = ggml_cuda_info().devices[id].nsm * (WARP_SIZE * 8);
             const int required_n_elem = (params.ncols + total_threads - 1) / total_threads;
@@ -545,6 +599,10 @@ void ggml_cuda_op_soft_max(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     GGML_ASSERT(!src1 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_F32); // src1 contains mask and it is optional
 
+    if (ggml_is_empty(src0)) {
+        return;
+    }
+
     const int64_t nrows_x = ggml_nrows(src0);
     const int64_t nrows_y = src0->ne[1];
 
@@ -565,15 +623,13 @@ void ggml_cuda_op_soft_max(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t ne12 = src1 ? src1->ne[2] : 1;
     const int64_t ne13 = src1 ? src1->ne[3] : 1;
 
-    const uint32_t n_head      = src0->ne[2];
-    const uint32_t n_head_log2 = 1u << (uint32_t) floorf(log2f((float) n_head));
+    const int64_t n_head_log2 = int64_t{1} << (int) floor(log2((double) src0->ne[2]));
 
     const float m0 = powf(2.0f, -(max_bias       ) / n_head_log2);
     const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
 
 
     soft_max_params params = {};
-    params.nheads = src0->ne[2];
     params.n_head_log2 = n_head_log2;
     params.ncols = ne00;
     params.nrows_x = nrows_x;
