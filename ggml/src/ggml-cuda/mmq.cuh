@@ -554,9 +554,10 @@ static __device__ __forceinline__ void mul_mat_q_process_tile_impl(
         __syncthreads();
     }
 
-    if (fixup) {
-        ggml_cuda_mmq_write_back<type, J, fallback, prec_src1, has_fusion, GGML_TYPE_F32>(
-            sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), y_scale, I, I, J, glu_op, glu_limit, x_scale, gate_scale);
+    if constexpr (fixup) {
+        // Keep a full tile stride between blocks even when only J_dot columns are computed.
+        ggml_cuda_mmq_write_back<type, J, fallback, prec_src1, has_fusion, GGML_TYPE_F32, J_dot>(
+            sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), y_scale, I, I, J_dot, glu_op, glu_limit, x_scale, gate_scale);
         return;
     }
 
@@ -583,11 +584,11 @@ static constexpr __host__ __device__ bool mmq_should_skip_cols(int groups, int q
     return groups >= 4 || (groups == 2 && qr == 1);
 }
 
-// Choose one bound for the whole block before K. Write-back always uses the exact number of columns.
+// Choose one bound for the whole block before K. Only valid columns are written to dst.
 template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion, bool skip_cols, typename... Args>
 static __device__ __forceinline__ void mul_mat_q_process_tile(const int tile_y_j_sup, Args... args) {
     constexpr ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, prec_src1);
-    if constexpr (skip_cols && !fixup && config.type != GGML_TYPE_COUNT) {
+    if constexpr (skip_cols && config.type != GGML_TYPE_COUNT) {
         // Align each bound to a complete j0 iteration so all warps can stop at the same column.
         typedef mmq_mma_tile_c<int> tile_C;
         constexpr int nwarps = config.nthreads / ggml_cuda_get_physical_warp_size();
@@ -988,7 +989,8 @@ static __global__ void mul_mat_q_stream_k_fixup(
 
     // Empty expert tiles never write partial sums.
     const ggml_cuda_mm_id_tile_spec tsj = ids_dst ? tile_spec[jt] : ggml_cuda_mm_id_tile_spec{};
-    if (ids_dst && tsj.col_high <= tsj.col_low) {
+    const int j_sup = ids_dst ? tsj.col_high - tsj.col_low : ncols_dst - jt*J;
+    if (j_sup <= 0) {
         return;
     }
 
@@ -1010,12 +1012,12 @@ static __global__ void mul_mat_q_stream_k_fixup(
 
         any_fixup = true;
 
-
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
-
-            sum[j0/nwarps] += tmp_last_tile[bidx*(J*I) + j*I + i];
+            if (j < j_sup) {
+                sum[j0/nwarps] += tmp_last_tile[bidx*(J*I) + j*I + i];
+            }
         }
 
         // If this block started in a previous tile we are done and don't need to combine additional partial results.
@@ -1035,7 +1037,6 @@ static __global__ void mul_mat_q_stream_k_fixup(
         dst += offset_dst;
 
         const int i_max = nrows_x   - it*I - 1;
-        const int j_sup = ncols_dst - jt*J;
         if (fallback && i > i_max) {
             return;
         }
@@ -1055,12 +1056,8 @@ static __global__ void mul_mat_q_stream_k_fixup(
     }
 
     __shared__ int ids_dst_shared[J];
-    const int col_low  = tsj.col_low;
-    const int col_high = tsj.col_high;
-    const int j_sup    = col_high - col_low;
-
-    for (int j = threadIdx.y*warp_size + threadIdx.x; j < J; j += nwarps*warp_size) {
-        ids_dst_shared[j] = ids_dst[col_low + j];
+    for (int j = threadIdx.y*warp_size + threadIdx.x; j < j_sup; j += nwarps*warp_size) {
+        ids_dst_shared[j] = ids_dst[tsj.col_low + j];
     }
     __syncthreads();
 
