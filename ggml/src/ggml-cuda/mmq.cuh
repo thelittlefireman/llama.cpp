@@ -598,8 +598,12 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(const int tile_y_j
         constexpr int groups = J / j_step;
 
         if constexpr (mmq_should_skip_cols(groups, ggml_cuda_type_traits<type>::qr)) {
-            if (tile_y_j_sup <= J/2) {
+            constexpr int last = groups % 4 == 0 ? 3*J/4 : J/2;
+            if (tile_y_j_sup <= last) {
                 if constexpr (groups % 4 == 0) {
+                    if (tile_y_j_sup > J/2) {
+                        return mul_mat_q_process_tile_impl<type, J, fallback, fixup, prec_src1, has_fusion, 3*J/4>(tile_y_j_sup, args...);
+                    }
                     if (tile_y_j_sup <= J/4) {
                         return mul_mat_q_process_tile_impl<type, J, fallback, fixup, prec_src1, has_fusion, J/4>(tile_y_j_sup, args...);
                     }
@@ -1310,7 +1314,13 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     if constexpr (mmq_has_config<type>(J, fallback, prec_src1, false)) {
         if constexpr (mmq_has_config<type>(J, fallback, prec_src1, true)) {
             const int tail = args.ncols_dst % J;
-            if (args.ids_dst || (tail != 0 && tail <= J/2)) {
+            bool use_tail = tail != 0 && tail <= J/2;
+            if (!args.ids_dst && tail > J/2 && tail <= 3*J/4) {
+                const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+                const auto config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
+                use_tail = (J / mmq_column_step(config, cc)) % 4 == 0;
+            }
+            if (args.ids_dst || use_tail) {
                 launch_mul_mat_q_impl<type, J, fallback, prec_src1, has_fusion, true>(ctx, args, stream);
                 return;
             }
