@@ -1206,7 +1206,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     // If a block works on several tiles, the column tiles go outermost.
     // Then the blocks that work on the same rows of x run at the same time and share x in L2.
     // This only helped on GB10. Only the widest tiles get this kernel variant, to limit the compile time.
-    const bool use_jiwz = J == 128 && cc == GGML_CUDA_CC_GB10 && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_GB10 &&
+    const bool use_jiwz = !skip_cols && J == 128 && cc == GGML_CUDA_CC_GB10 && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_GB10 &&
         args.ids_dst == nullptr && ntiles_dst > nblocks_stream_k;
     const mmq_iter_order iter_order = use_jiwz ? MMQ_ITER_ORDER_JIWZ : MMQ_ITER_ORDER_IWZJ;
     const uint3 ntizw_fd = (iter_order == MMQ_ITER_ORDER_JIWZ) ? init_fastdiv_values(nti*ntzw) : make_uint3(0, 0, 0);
@@ -1309,7 +1309,8 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fu
 static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     if constexpr (mmq_has_config<type>(J, fallback, prec_src1, false)) {
         if constexpr (mmq_has_config<type>(J, fallback, prec_src1, true)) {
-            if (args.ids_dst) {
+            const int tail = args.ncols_dst % J;
+            if (args.ids_dst || (tail != 0 && tail <= J/2)) {
                 launch_mul_mat_q_impl<type, J, fallback, prec_src1, has_fusion, true>(ctx, args, stream);
                 return;
             }
