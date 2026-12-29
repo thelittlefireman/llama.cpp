@@ -13,8 +13,8 @@ template <typename T> using mmq_mma_tile_c = tile<16, 16, T, DATA_LAYOUT_J_MAJOR
 template <typename T> using mmq_mma_tile_c = tile<16,  8, T>;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 
-template <ggml_type type, int J, bool fallback, bool skip_cols> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_0_q8_1(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_sup) {
+template <ggml_type type, int J, bool fallback, int J_dot> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_0_q8_1(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
@@ -32,11 +32,8 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
         const int k0 = k00 + k01;
 
 #pragma unroll
-        for (int j0 = 0; j0 < J; j0 += nwarps) {
+        for (int j0 = 0; j0 < J_dot; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
-            if (skip_cols && j0 >= j_sup) {
-                break;
-            }
 
 #pragma unroll
             for (int i0 = 0; i0 < I; i0 += warp_size) {
@@ -75,8 +72,8 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
     }
 }
 
-template <ggml_type type, int J, bool fallback, bool skip_cols> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_1_q8_1(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_sup) {
+template <ggml_type type, int J, bool fallback, int J_dot> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_1_q8_1(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
@@ -94,11 +91,8 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
         const int k0 = k00 + k01;
 
 #pragma unroll
-        for (int j0 = 0; j0 < J; j0 += nwarps) {
+        for (int j0 = 0; j0 < J_dot; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
-            if (skip_cols && j0 >= j_sup) {
-                break;
-            }
 
 #pragma unroll
             for (int i0 = 0; i0 < I; i0 += warp_size) {
@@ -148,9 +142,9 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
 }
 
 // MMA instructions are collective. Skip a whole output fragment only if its first column is out of bounds.
-template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout, bool skip_cols>
+template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout, int J_dot>
 static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
-    const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_sup) {
+    const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
     typedef tile<16,  8, int, input_layout> tile_A;
@@ -186,10 +180,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
         }
 
 #pragma unroll
-        for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-            if (skip_cols && j0 >= j_sup) {
-                break;
-            }
+        for (int j0 = 0; j0 < J_dot; j0 += ntx*tile_C::J) {
 
             tile_B B;
             load_ldmatrix(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
@@ -261,10 +252,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
     }
 
 #pragma unroll
-    for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-        if (skip_cols && j0 >= j_sup) {
-            break;
-        }
+    for (int j0 = 0; j0 < J_dot; j0 += ntx*tile_C::J) {
 
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
@@ -311,11 +299,8 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
 // #pragma unroll
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
 #pragma unroll
-        for (int j0 = 0; j0 < J; j0 += nwarps) {
+        for (int j0 = 0; j0 < J_dot; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
-            if (skip_cols && j0 >= j_sup) {
-                break;
-            }
 
 #pragma unroll
             for (int i0 = 0; i0 < I; i0 += warp_size) {
@@ -359,8 +344,8 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
 }
 
 
-template <ggml_type type, int J, bool fallback, bool skip_cols> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_sup) {
+template <ggml_type type, int J, bool fallback, int J_dot> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
     typedef tile<16,  8, int, input_layout> tile_A;
@@ -390,10 +375,7 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
         }
 
 #pragma unroll
-        for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-            if (skip_cols && j0 >= j_sup) {
-                break;
-            }
+        for (int j0 = 0; j0 < J_dot; j0 += ntx*tile_C::J) {
 
             tile_B B;
             load_ldmatrix(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
@@ -460,10 +442,7 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
     }
 
 #pragma unroll
-    for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-        if (skip_cols && j0 >= j_sup) {
-            break;
-        }
+    for (int j0 = 0; j0 < J_dot; j0 += ntx*tile_C::J) {
 
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
@@ -507,11 +486,8 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
 // #pragma unroll
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
 #pragma unroll
-        for (int j0 = 0; j0 < J; j0 += nwarps) {
+        for (int j0 = 0; j0 < J_dot; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
-            if (skip_cols && j0 >= j_sup) {
-                break;
-            }
 
 #pragma unroll
             for (int i0 = 0; i0 < I; i0 += warp_size) {
@@ -563,8 +539,8 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
 }
 
 // Used for Q3_K, IQ2_S, and IQ2_XS:
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool skip_cols> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_sup) {
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, int J_dot> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
     typedef tile<16,  4, int, input_layout> tile_A;
@@ -594,10 +570,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool skip_c
         }
 
 #pragma unroll
-        for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-            if (skip_cols && j0 >= j_sup) {
-                break;
-            }
+        for (int j0 = 0; j0 < J_dot; j0 += ntx*tile_C::J) {
 
             tile_B B;
             load_ldmatrix(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
@@ -664,10 +637,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool skip_c
     }
 
 #pragma unroll
-    for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-        if (skip_cols && j0 >= j_sup) {
-            break;
-        }
+    for (int j0 = 0; j0 < J_dot; j0 += ntx*tile_C::J) {
 
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
@@ -715,11 +685,8 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool skip_c
         const int k0 = k00 + k01;
 
 #pragma unroll
-        for (int j0 = 0; j0 < J; j0 += nwarps) {
+        for (int j0 = 0; j0 < J_dot; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
-            if (skip_cols && j0 >= j_sup) {
-                break;
-            }
 
 #pragma unroll
             for (int i0 = 0; i0 < I; i0 += warp_size) {
@@ -756,8 +723,8 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool skip_c
 #endif // AMD_MFMA_AVAILABLE || AMD_WMMA_AVAILABLE
 }
 
-template <ggml_type type, int J, bool fallback, bool skip_cols> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q6_K_q8_1(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_sup) {
+template <ggml_type type, int J, bool fallback, int J_dot> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q6_K_q8_1(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
     typedef tile<16,  4, int, input_layout> tile_A;
@@ -788,10 +755,7 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
         }
 
 #pragma unroll
-        for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-            if (skip_cols && j0 >= j_sup) {
-                break;
-            }
+        for (int j0 = 0; j0 < J_dot; j0 += ntx*tile_C::J) {
 
             tile_B B;
             load_ldmatrix(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
@@ -874,10 +838,7 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
     }
 
 #pragma unroll
-    for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-        if (skip_cols && j0 >= j_sup) {
-            break;
-        }
+    for (int j0 = 0; j0 < J_dot; j0 += ntx*tile_C::J) {
 
         float tmp[ntx][tile_C::ne] = {{0.0f}};
 
@@ -936,11 +897,8 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
         const int k0 = k00 + k01;
 
 #pragma unroll
-        for (int j0 = 0; j0 < J; j0 += nwarps) {
+        for (int j0 = 0; j0 < J_dot; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
-            if (skip_cols && j0 >= j_sup) {
-                break;
-            }
 
 #pragma unroll
             for (int i0 = 0; i0 < I; i0 += warp_size) {
@@ -992,8 +950,8 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
 // Both quantizations encode values as e2m1 (FP4) and produce one uint32 scale per
 // m16n8k64 MMA call; only the PTX kind (scale_vec::2X ue8m0 vs scale_vec::4X ue4m3)
 // and the per-type stride constant differ.
-template <ggml_type type, int J, bool fallback, bool skip_cols> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_fp4_fp4(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_sup) {
+template <ggml_type type, int J, bool fallback, int J_dot> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_fp4_fp4(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
 
     typedef tile<16, 8, int>      tile_A;
     typedef tile<8,  8, int>      tile_B;
@@ -1031,10 +989,7 @@ template <ggml_type type, int J, bool fallback, bool skip_cols> static __device_
     }
 
 #pragma unroll
-    for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
-        if (skip_cols && j0 >= j_sup) {
-            break;
-        }
+    for (int j0 = 0; j0 < J_dot; j0 += ntx * tile_C::J) {
 
         tile_B   B[nfrags];
         uint32_t scaleB[nfrags];
