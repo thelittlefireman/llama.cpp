@@ -529,6 +529,12 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     }
 }
 
+// Padded queries can reuse the last valid column. Only the logical column is used for writeback.
+template <int ncols1>
+static __device__ __forceinline__ uint32_t flash_attn_tile_q_col(const int col_Q_0, const int j, const uint32_t n_queries) {
+    return ncols1 == 1 ? col_Q_0 : min(uint32_t(col_Q_0) + j, n_queries - 1);
+}
+
 // Function that performs a single iteration of the main loop over up to nbatch_fa tokens.
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int DV, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_KQ, typename T_acc, typename T_K, typename T_V>
@@ -596,7 +602,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     // Apply logit softcap + mask, update KQ_max:
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
-        const int j = fastmodulo(col_Q_0 + (jc0 + (threadIdx.y / np)*cpw)/ncols2, ne01);
+        const int jc = jc0 + (threadIdx.y / np)*cpw;
+        const int j = flash_attn_tile_q_col<ncols1>(col_Q_0, jc / ncols2, ne01.z);
 
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
@@ -940,7 +947,7 @@ static __global__ void flash_attn_tile(
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
         const int jc = jc0 + (threadIdx.y / np)*cpw;
 
-        const int j = jc / ncols2;
+        const uint32_t j = flash_attn_tile_q_col<ncols1>(col_Q_0, jc / ncols2, ne01.z);
         const int c = jc % ncols2;
 
         constexpr int cpy_ne_D = cpy_ne < DKQp/warp_size ? cpy_ne : DKQp/warp_size;
@@ -950,7 +957,7 @@ static __global__ void flash_attn_tile(
             if (i0 + np*warp_size*cpy_ne_D <= DKQ || i0 + (threadIdx.y % np)*(warp_size*cpy_ne_D) + threadIdx.x*cpy_ne_D < DKQ) {
                 __align__(16) float tmp_f[cpy_ne_D] = {0.0f};
                 ggml_cuda_memcpy_1<sizeof(tmp_f)>
-                    (tmp_f, Q_f2 + c*s02 + fastmodulo(col_Q_0 + j, ne01)*s01 + i0/2 + (threadIdx.y % np)*(warp_size*(cpy_ne_D/2)) + threadIdx.x*(cpy_ne_D/2));
+                    (tmp_f, Q_f2 + c*s02 + j*s01 + i0/2 + (threadIdx.y % np)*(warp_size*(cpy_ne_D/2)) + threadIdx.x*(cpy_ne_D/2));
 
 #pragma unroll
                 for (int i1 = 0; i1 < cpy_ne_D; ++i1) {
