@@ -164,9 +164,14 @@ static __global__ void mul_mat_vec_f(
         }
     }
 
-    if (channel_x >= 0) {
+    if (channel_x >= 0 && tid < ncols2) {
+        const T_y2 * y_cols[ncols_dst];
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            y_cols[j] = (const T_y2 *) y + int64_t(j)*stride_col_y2 + tid;
+        }
+
         if constexpr (std::is_same_v<T, float>) {
-            const float2 * y2 = (const float2 *) y;
             const float2 * x2 = (const float2 *) x;
             [[maybe_unused]] const float2 * gate_x2 = nullptr;
             if constexpr (has_fusion) {
@@ -187,7 +192,7 @@ static __global__ void mul_mat_vec_f(
 
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
-                    const float2 tmpy = y2[j*stride_col_y2 + col2];
+                    const float2 tmpy = y_cols[j][col2 - tid];
                     ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
                     ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
 
@@ -200,7 +205,6 @@ static __global__ void mul_mat_vec_f(
                 }
             }
         } else if constexpr (std::is_same_v<T, half>) {
-            const float2 * y2 = (const float2 *) y;
             const half2 * x2 = (const half2 *) x;
             [[maybe_unused]] const half2 * gate_x2 = nullptr;
             if constexpr (has_fusion) {
@@ -221,7 +225,7 @@ static __global__ void mul_mat_vec_f(
                     (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 #pragma unroll
                     for (int j = 0; j < ncols_dst; ++j) {
-                        const float2 tmpy = y2[j*stride_col_y2 + col2];
+                        const float2 tmpy = y_cols[j][col2 - tid];
                         ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
                         ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
 
@@ -249,7 +253,7 @@ static __global__ void mul_mat_vec_f(
                     (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 #pragma unroll
                     for (int j = 0; j < ncols_dst; ++j) {
-                        const float2 tmpy = y2[j*stride_col_y2 + col2];
+                        const float2 tmpy = y_cols[j][col2 - tid];
                         sumh2[j] += tmpx * make_half2(tmpy.x, tmpy.y);
 
                         if constexpr (has_fusion) {
@@ -278,7 +282,6 @@ static __global__ void mul_mat_vec_f(
 #endif // FP16_AVAILABLE
             }
         } else if constexpr (std::is_same_v<T, nv_bfloat16>) {
-            const T_y2 * y2 = (const T_y2 *) y;
 //TODO: add support for ggml_cuda_mad for hip_bfloat162
 #if defined(GGML_USE_HIP)
             const int * x2 = (const int *) x;
@@ -298,7 +301,7 @@ static __global__ void mul_mat_vec_f(
                 }
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
-                    const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
+                    const float2 tmpy = ggml_cuda_cast<float2>(y_cols[j][col2 - tid]);
                     const float tmpx0 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[0]);
                     const float tmpx1 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[1]);
                     ggml_cuda_mad(sumf[j], tmpx0, tmpy.x);
@@ -333,7 +336,7 @@ static __global__ void mul_mat_vec_f(
                 (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
-                    const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
+                    const float2 tmpy = ggml_cuda_cast<float2>(y_cols[j][col2 - tid]);
                     ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
                     ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
 
@@ -347,7 +350,6 @@ static __global__ void mul_mat_vec_f(
             }
 #endif
         } else if constexpr (std::is_same_v<T, ggml_fp8_e4m3_t>) {
-            const T_y2 * y2 = (const T_y2 *) y;
             for (int col2 = tid; col2 < ncols2; col2 += block_size) {
                 const float2 tmpx = mmvf_load_fp8x2(x, col2);
                 [[maybe_unused]] float2 tmpx_gate = {};
@@ -359,7 +361,7 @@ static __global__ void mul_mat_vec_f(
                 (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
-                    const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
+                    const float2 tmpy = ggml_cuda_cast<float2>(y_cols[j][col2 - tid]);
                     ggml_cuda_mad(sumf[j], tmpx, tmpy);
 
                     if constexpr (has_fusion) {
