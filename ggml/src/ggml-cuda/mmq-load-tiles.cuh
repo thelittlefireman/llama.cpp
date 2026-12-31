@@ -528,16 +528,28 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const block_q2_K * bxi = (const block_q2_K *) x + kbx0 + i*stride;
 
         const int x_ql_0 = get_int_b2(bxi->qs, kqsx);
-        const int sc_m   = bxi->scales[kqsx];
+#ifdef GCN
+        // Group the four lookup tables used by each quad. Paired scales are now four lanes apart.
+        const int sc_idx = (kqsx & 8) | ((kqsx & 3) << 1) | ((kqsx >> 2) & 1);
+#else
+        const int sc_idx = kqsx;
+#endif // GCN
+        const int sc_m   = bxi->scales[sc_idx];
 
         // Re-quantize Q2_K to Q8_0 (32-element blocks) on load so MMQ can use the faster Q8_0xQ8_1 dot products.
-        // Each of the 16 threads per row (kqsx = 0..15) owns one 16-element Q2_K sub-block; lanes (2*b, 2*b + 1) form Q8_0 block b.
+        // The scales at indices 2*b and 2*b + 1 share one Q8_0 block.
         const float2 dm     = __half22float2(bxi->dm);
         const float  d_s    = dm.x * (sc_m & 0x0F);
         const float  m_s    = dm.y * (sc_m >> 4);
         // w(q) = d_s*q - m_s is linear in q in {0, 1, 2, 3}, so max |w| occurs at q = 0 or q = 3.
         const float  amax_s = fmaxf(fabsf(m_s), fabsf(3.0f*d_s - m_s));
-        const float  amax_b = fmaxf(amax_s, ggml_cuda_shfl_xor(amax_s, 1, 16));
+#ifdef GCN
+        // Reverse groups of eight and then four lanes to exchange lanes with XOR 4.
+        const float peer = ggml_hip_dpp_update<0x1b>(ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(amax_s));
+#else
+        const float peer = ggml_cuda_shfl_xor(amax_s, 1, 16);
+#endif // GCN
+        const float amax_b = fmaxf(amax_s, peer);
 
         // Use a power-of-2 Q8_0 scale d_q8 = 2^(e - 6) derived from the IEEE-754 exponent e of amax_b * (128/127):
         // since amax_b * (128/127) < 2^(e + 1), |w / d_q8| < 127, avoiding int8 overflow and eliminating float division.
@@ -546,9 +558,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const float    d_q8     = amax_b != 0.0f ? __uint_as_float(exp_bits - (6u << 23)) : 0.0f;
         const float    id_256   = amax_b != 0.0f ? __uint_as_float((268u << 23) - exp_bits) : 0.0f;
 
-        if ((kqsx & 1) == 0) {
+        if ((sc_idx & 1) == 0) {
             constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
-            x_df[i*sram_stride + kqsx/2 + (staggered ? (i/8)%4 : 0)] = d_q8;
+            x_df[i*sram_stride + sc_idx/2 + (staggered ? (i/8)%4 : 0)] = d_q8;
         }
 
         // Build a 4-byte LUT [q8(0), q8(1), q8(2), q8(3)] for this sub-block in Q8.8 fixed-point:
@@ -568,12 +580,17 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const uint32_t lut   = __byte_perm(lut01, lut23, 0x5410);
 #endif // GGML_USE_HIP
 
+#ifdef GCN
+        const uint32_t lut_quad[4] = {ggml_hip_dpp_update<0x00>(lut), ggml_hip_dpp_update<0x55>(lut), ggml_hip_dpp_update<0xaa>(lut), ggml_hip_dpp_update<0xff>(lut)};
+#endif // GCN
 #pragma unroll
         for (int l = 0; l < QR2_K; ++l) {
             const int k = (kqsx/8)*32 + l*8 + kqsx % 8;
-            const int s = k / 4; // Q2_K sub-block index (0..15) for elements 4*k .. 4*k + 3.
-
-            const uint32_t lut_l = ggml_cuda_shfl(lut, s, 16);
+#ifdef GCN
+            const uint32_t lut_l = lut_quad[l];
+#else
+            const uint32_t lut_l = ggml_cuda_shfl(lut, k / 4, 16);
+#endif // GCN
 
             const int x_qs_k = (x_ql_0 >> (2*l)) & 0x03030303;
 #ifdef GGML_USE_HIP
