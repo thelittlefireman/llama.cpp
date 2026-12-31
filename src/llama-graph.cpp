@@ -5150,8 +5150,10 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
-    // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+    // Meta gathers split rows once for all samplers. Inactive chains need a valid row even with no output.
+    ggml_tensor * logits_t = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && n_rows > 0
+        ? ggml_dup(ctx0, res->t_logits)
+        : ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
 
     for (const auto & entry : samplers) {
         if (entry.second->iface->backend_reset) {

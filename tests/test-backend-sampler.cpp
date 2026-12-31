@@ -26,6 +26,7 @@ struct test_args {
     std::string model;
     std::string test;
     std::string device = "auto";
+    bool tensor = false;
 };
 
 struct test_params {
@@ -35,7 +36,7 @@ struct test_params {
 static llama_model_ptr load_model(const test_args & args) {
     auto mparams = llama_model_default_params();
 
-    ggml_backend_dev_t devs[2] = { nullptr, nullptr };
+    ggml_backend_dev_t devs[3] = {};
 
     if (args.device != "auto") {
         if (args.device == "gpu") {
@@ -59,6 +60,15 @@ static llama_model_ptr load_model(const test_args & args) {
         mparams.devices = devs;
 
         fprintf(stderr, "Using device: %s\n", ggml_backend_dev_name(devs[0]));
+    }
+
+    if (args.tensor) {
+        mparams.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+        mparams.n_gpu_layers = 999;
+        if (args.device == "cpu") {
+            // Exercise the Meta backend with two CPU instances on machines without GPUs.
+            devs[1] = devs[0];
+        }
     }
 
     llama_model_ptr res;
@@ -2261,6 +2271,10 @@ static test_args parse_cli(int argc, char ** argv) {
     for (int i = 1; i < argc; ++i) {
         const char * arg = argv[i];
 
+        if (std::strcmp(arg, "--tensor") == 0) {
+            out.tensor = true;
+            continue;
+        }
         if (std::strcmp(arg, "--test") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "--test expects a value\n");
