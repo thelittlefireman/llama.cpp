@@ -84,7 +84,14 @@ struct ggml_cuda_mmvq_config {
 // ---------------------------------------------------------------------------------------------
             case GGML_TYPE_Q2_K: switch (vdr) {
                 case 1:  return vec_dot_q2_K_q8_1<1>;
-                case 2:  return vec_dot_q2_K_q8_1<2>;
+                case 2:
+#ifdef GCN
+                    // Prescale only when it at least halves the number of scale multiplications.
+                    if (J >= 2*vdr) {
+                        return vec_dot_q2_K_q8_1<2, true>;
+                    }
+#endif // GCN
+                    return vec_dot_q2_K_q8_1<2>;
                 case 4:  return vec_dot_q2_K_q8_1<4>;
                 default: return nullptr;
             }

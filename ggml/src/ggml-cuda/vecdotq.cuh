@@ -240,7 +240,7 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
     return sum;
 }
 // contiguous v/x values
-template <int vdr>
+template <int vdr, bool prescale = false>
 static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmvq(
     const int * __restrict__ v, const int * __restrict__ u, const int * __restrict__ scales,
     const half2 & dm2, const float * __restrict__ d8) {
@@ -250,19 +250,25 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmvq(
 
 #pragma unroll
     for (int i = 0; i < QR2_K; ++i) {
+#ifdef GCN
+        const int sc = uint32_t(scales[0]) >> (8*i);
+#else
         const int sc = scales[i/2] >> (16*(i%2));
+#endif // GCN
 
         int sumi_d = 0;
         int sumi_m = 0;
 #pragma unroll
         for (int j = 0; j < vdr; ++j) {
             const int vi = (v[j] >> (2*i)) & 0x03030303;
+            // Each byte is at most 3*15 = 45, so the product has no carry between bytes.
+            const int qi = prescale ? vi * (sc & 0xF) : vi;
 
-            sumi_d = ggml_cuda_dp4a(vi,         u[vdr*i + j], sumi_d); // SIMD dot product
+            sumi_d = ggml_cuda_dp4a(qi,         u[vdr*i + j], sumi_d); // SIMD dot product
             sumi_m = ggml_cuda_dp4a(0x01010101, u[vdr*i + j], sumi_m); // sum of q8_1 values
         }
 
-        sumf_d += d8[i] * (sumi_d * (sc & 0xF));
+        sumf_d += d8[i] * (prescale ? sumi_d : sumi_d * (sc & 0xF));
         sumf_m += d8[i] * (sumi_m * ((sc >> 4) & 0xF)); // multiply constant q2_K part with sum of q8_1 values
     }
 
@@ -736,7 +742,7 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
     return vec_dot_q8_0_q8_1_impl<float, vdr>(v, u, bq8_0->d, __low2half(bq8_1->ds));
 }
 
-template <int vdr>
+template <int vdr, bool prescale = false>
 static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
     static_assert(vdr >= 1 && QI2_K % vdr == 0, "bad vdr");
@@ -754,11 +760,15 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
         v[j] = get_int_b4(bq2_K->qs, iqs + j);
     }
 
-    // scale of shift i is byte 2*i + (iqs8 >= QI8_1/2) of the 8 bytes for this half
+    const int sc0 = get_int_b4(bq2_K->scales, 2*(iqs / QI8_1) + 0);
+    const int sc1 = get_int_b4(bq2_K->scales, 2*(iqs / QI8_1) + 1);
+#ifdef GCN
+    // Select the four even or odd scale bytes for this half of each Q8_1 block.
+    const int scales[2] = {int(ggml_hip_perm(sc1, sc0, iqs8 < QI8_1/2 ? 0x06040200 : 0x07050301)), 0};
+#else
     const int sc_shift = 8 * (iqs8 / (QI8_1/2));
-    int scales[2];
-    scales[0] = get_int_b4(bq2_K->scales, 2*(iqs / QI8_1) + 0) >> sc_shift;
-    scales[1] = get_int_b4(bq2_K->scales, 2*(iqs / QI8_1) + 1) >> sc_shift;
+    const int scales[2] = {sc0 >> sc_shift, sc1 >> sc_shift};
+#endif // GCN
 
     int    u[vdr*QR2_K];
     float d8[QR2_K];
@@ -772,7 +782,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
         d8[i] = __low2float(bq8_1[bq8_offset + i].ds);
     }
 
-    return vec_dot_q2_K_q8_1_impl_mmvq<vdr>(v, u, scales, bq2_K->dm, d8);
+    return vec_dot_q2_K_q8_1_impl_mmvq<vdr, prescale>(v, u, scales, bq2_K->dm, d8);
 }
 
 template <int vdr>
