@@ -465,8 +465,9 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
 
     constexpr int stride_tile_K = std::is_same_v<T_vec_dot, half2> ? nbatch_K/2 + cpy_ne : nbatch_K + cpy_ne;
-    // Number of values per element of K, quantized data is addressed in blocks.
-    constexpr int K_ne = std::is_same_v<T_K, block_q4_0> ? QK4_0 : std::is_same_v<T_K, block_q8_0> ? QK8_0 : 2;
+    // K is addressed in half2 elements or whole quantization blocks.
+    static_assert(QK4_0 == QK4_1 && QK4_0 == QK5_0 && QK4_0 == QK5_1 && QK4_0 == QK8_0, "bad block size");
+    constexpr int K_ne = std::is_same_v<T_K, half2> ? 2 : QK4_0;
     if constexpr (nbatch_K % K_ne == 0) {
         flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, KV_indirection, false, T_K, T_vec_dot>
             (K_h2 + k_KQ_0/K_ne, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
@@ -1332,7 +1333,7 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     // a mask with a head dimension is not shared by the Q heads of a K/V head
     const bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && Q->ne[1] <= gqa_limit && n_kv % FATTN_KQ_STRIDE == 0;
 
-    if constexpr (DKQ == 64 || DKQ == 128) {
+    if constexpr (!use_kv_rows && (DKQ == 64 || DKQ == 128)) {
         if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
             if (dst->src[5]) {
                 launch_fattn_tile_switch_ncols1<DKQ, DV, 1, use_logit_softcap, type_K, type_V, true, true>(ctx, dst);
@@ -1424,7 +1425,7 @@ void ggml_cuda_flash_attn_ext_tile_case(ggml_backend_cuda_context & ctx, ggml_te
     if (logit_softcap == 0.0f) {
         constexpr bool use_logit_softcap = false;
 #ifdef GGML_USE_HIP
-        if constexpr ((DKQ == 128 || DKQ == 256) && (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0)) {
+        if constexpr (DKQ == 128 || DKQ == 256) {
             if (dst->src[5] && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
                 launch_fattn_tile_switch_ncols2<DKQ, DV, use_logit_softcap, type_K, type_V, true>(ctx, dst);
                 return;

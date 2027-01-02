@@ -1825,9 +1825,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 1, 4096, 256, 1, 2, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 8, 4, 4096, 1024, 64, 2, GGML_TYPE_F16, true));
     // GQA tile alignment depends on the row list, not the cache size.
-    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0}) {
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 4, 1000, 256, 1, 3, type_KV, true));
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 1024, 257, 3, 3, type_KV, true));
+        if (ggml_is_quantized(type_KV)) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 1024, 512, 8, 3, type_KV, true, false, false, 32, 0));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 1024, 512, 1, 3, type_KV, true, false, false, 0, 32));
+        }
     }
     // K and V can have different physical row strides.
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 1, 4, 256, 256, 1, 1, GGML_TYPE_F16, false, false, false, 8, 0));

@@ -1,6 +1,64 @@
 #include "common-context.cuh"
 #include "fattn-tile.cuh"
 
+#ifdef GGML_USE_HIP
+#include "fattn-vec-quant.cuh"
+
+// These formats only need indirect TILE loads. Reuse the four-value VEC dequantizers for both K and V.
+template <typename T_dst>
+using fattn_tile_scalar_t = std::conditional_t<std::is_same_v<T_dst, half2>, half, float>;
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, typename T_dst>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, true, false, block_q4_1, T_dst> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, true, block_q4_1, T_dst, 4, dequantize_V_q4_1<fattn_tile_scalar_t<T_dst>, 4>> {};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, typename T_dst>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, true, false, block_q5_0, T_dst> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, true, block_q5_0, T_dst, 4, dequantize_V_q5_0<fattn_tile_scalar_t<T_dst>, 4>> {};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, typename T_dst>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, true, false, block_q5_1, T_dst> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, true, block_q5_1, T_dst, 4, dequantize_V_q5_1<fattn_tile_scalar_t<T_dst>, 4>> {};
+
+typedef void (* fattn_tile_rows_case_t)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+template <ggml_type type>
+static fattn_tile_rows_case_t ggml_cuda_fattn_tile_rows_case(const int64_t head_size) {
+    switch (head_size) {
+        case 128: return launch_fattn_tile_switch_ncols2<128, 128, false, type, type, true>;
+        case 256: return launch_fattn_tile_switch_ncols2<256, 256, false, type, type, true>;
+        default:  return nullptr;
+    }
+}
+
+// Only instantiate the GCN row-list variants, not dense, indexed-bias or softcap kernels.
+static fattn_tile_rows_case_t ggml_cuda_get_fattn_tile_rows_case(const int cc, const ggml_tensor * dst) {
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    if (!GGML_CUDA_CC_IS_GCN(cc) || !dst->src[5] || ggml_flash_attn_ext_bias_is_indexed(dst) ||
+            K->type != V->type || K->ne[0] != V->ne[0]) {
+        return nullptr;
+    }
+
+    if constexpr (GGML_CUDA_FA_Q4_1_Q4_1) {
+        if (K->type == GGML_TYPE_Q4_1) {
+            return ggml_cuda_fattn_tile_rows_case<GGML_TYPE_Q4_1>(K->ne[0]);
+        }
+    }
+    if constexpr (GGML_CUDA_FA_Q5_0_Q5_0) {
+        if (K->type == GGML_TYPE_Q5_0) {
+            return ggml_cuda_fattn_tile_rows_case<GGML_TYPE_Q5_0>(K->ne[0]);
+        }
+    }
+    if constexpr (GGML_CUDA_FA_Q5_1_Q5_1) {
+        if (K->type == GGML_TYPE_Q5_1) {
+            return ggml_cuda_fattn_tile_rows_case<GGML_TYPE_Q5_1>(K->ne[0]);
+        }
+    }
+    return nullptr;
+}
+#endif // GGML_USE_HIP
+
 template <ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
@@ -82,6 +140,12 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
+#ifdef GGML_USE_HIP
+    if (ggml_cuda_get_fattn_tile_rows_case(cc, dst)) {
+        return true;
+    }
+#endif
+
     const bool compiled = (GGML_CUDA_FA_Q4_0_Q4_0 && K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) ||
                           (GGML_CUDA_FA_Q8_0_Q8_0 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0);
     if (!compiled || K->ne[0] % ggml_blck_size(K->type) != 0 || V->ne[0] % ggml_blck_size(V->type) != 0) {
@@ -138,7 +202,14 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
-    if (ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[ctx.device].cc, dst)) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+#ifdef GGML_USE_HIP
+    if (auto rows_case = ggml_cuda_get_fattn_tile_rows_case(cc, dst)) {
+        rows_case(ctx, dst);
+        return;
+    }
+#endif
+    if (ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst)) {
         if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
             if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) {
                 ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
